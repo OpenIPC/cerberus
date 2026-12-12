@@ -4,6 +4,18 @@ The version lives in `CERBERUS_VERSION` in `src/cerberus.c` (`MAJOR.MINOR.PATCH`
 published only as the [`latest`](https://github.com/OpenIPC/cerberus/releases/latest) release
 (see the README); this file is the change history, newest first.
 
+## 0.3.5 — 2026-12-12
+
+- Sound events (T8): when `CERBERUS_SOUND=1` (`cerberus_sound=1`), the agent reads majestic's raw
+  16-bit LE PCM stream (`CERBERUS_AUDIO_URL`, default `http://127.0.0.1/audio.pcm`), computes
+  200 ms RMS in dBFS with an adaptive noise floor, and posts signed `kind: "sound"` `started` and
+  `ended` episodes with `levelDb` and `thresholdDb` over the same event channel as motion. Off by
+  default so cameras without a microphone stay untouched.
+- SD-card archive advertisement (T11): setting `CERBERUS_ARCHIVE_PORT` (`cerberus_archive_port`,
+  e.g. `80`) includes `{"kind":"Archive","port":…}` in the `services` list sent on `/enroll`,
+  enabling the cloud tunnel's HTTP Range archive bridge. Omitted when `0` (the default) for
+  compatibility with cameras without an SD card and older coordinators.
+
 ## 0.3.4 — 2026-11-13
 
 - The coordinator's `NightModeOn` / `NightModeOff` commands switch majestic into night or day mode
