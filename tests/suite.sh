@@ -659,6 +659,21 @@ sleep 1
 check "a stale pid is not signalled" "$(yes_if kill -0 $STRANGER)" "yes"
 kill $STRANGER 2>/dev/null
 
+# --------------------------------------------------------------- sound & archive
+section "sound events and SD-card archive service"
+CERBERUS_STORE=file:$T/arch.env CERBERUS_ARCHIVE_PORT=80 CERBERUS_ENROLLMENT_TOKEN=tok_wrong \
+	$A enroll >arch.log 2>&1
+check "CERBERUS_ARCHIVE_PORT advertises Archive in enroll services" \
+	"$(q 'E = [r for r in R if r["path"] == "/v1/enroll"][-1]; print(any(s.get("kind") == "Archive" and s.get("port") == 80 for s in E["body"].get("services", [])))')" "True"
+
+cp enrolled.env agent.env
+S_ENV="CERBERUS_SOUND=1 CERBERUS_AUDIO_URL=http://root:12345@127.0.0.1:8081/audio.pcm CERBERUS_SOUND_HOLD=1 CERBERUS_SOUND_QUIET=2 CERBERUS_MOTION_HOOK=$HOOK CERBERUS_PIDFILE=$T/cerberus.pid"
+runfor 10 sound.log $S_ENV
+check "sound: signed started episode from PCM stream" \
+	"$(q "print(any(r['path'].endswith('/events') and r['verified'] and r['body'].get('kind') == 'sound' and r['body'].get('phase') == 'started' and -120 <= r['body'].get('levelDb', -999) <= 0 and -120 <= r['body'].get('thresholdDb', -999) <= 0 for r in R))")" "True"
+check "sound: signed ended episode after quiet" \
+	"$(q "print(any(r['path'].endswith('/events') and r['verified'] and r['body'].get('kind') == 'sound' and r['body'].get('phase') == 'ended' and r['body'].get('durationSec', -1) >= 0 for r in R))")" "True"
+
 # ------------------------------------------------------------------ revocation
 section "revocation and removal"
 cp enrolled.env agent.env

@@ -258,6 +258,37 @@ class Majestic(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(out)
             return
+        if self.path == "/audio.pcm":
+            if self.headers.get("Authorization") != want:
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="majestic"')
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/pcm")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            # 16-bit signed LE PCM at 8 kHz: 0.6s quiet (~-72 dBFS), 2.4s loud (~-6 dBFS), then quiet.
+            quiet = (8).to_bytes(2, "little", signed=True) * 1600
+            loud = (16000).to_bytes(2, "little", signed=True) * 1600
+            try:
+                for _ in range(3):
+                    self.wfile.write(quiet)
+                    self.wfile.flush()
+                    time.sleep(0.1)
+                for _ in range(12):
+                    self.wfile.write(loud)
+                    self.wfile.flush()
+                    time.sleep(0.15)
+                for _ in range(25):
+                    self.wfile.write(quiet)
+                    self.wfile.flush()
+                    time.sleep(0.2)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if not self.path.startswith("/image.jpg"):
             self.send_response(404)
             self.send_header("Content-Length", "0")

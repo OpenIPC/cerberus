@@ -38,6 +38,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -70,7 +71,7 @@
 
 /* The version of every build, release builds included (#32); `make VERSION=...` overrides it for a test build. */
 #ifndef CERBERUS_VERSION
-#define CERBERUS_VERSION "0.3.4"
+#define CERBERUS_VERSION "0.3.5"
 #endif
 
 /* Where the errors are decoded. Printed after every fatal one: the reader is on a camera
@@ -154,6 +155,15 @@ struct cfg {
     int snapshot_max;           /* largest frame we accept from majestic, bytes */
     int motion_quiet;           /* seconds without motion that end an episode */
     int motion_max;             /* an episode is cut after this many seconds, whatever happens */
+    int archive_port;           /* SD-card archive HTTP port to advertise at enroll; 0 omits Archive */
+    int sound;                  /* monitor majestic's PCM audio for sound episodes; 0 disables */
+    const char *audio_url;      /* majestic's raw 16-bit LE PCM stream, user:pass@ allowed */
+    int audio_rate;             /* PCM sample rate in Hz (default 8000) */
+    int sound_margin;           /* dB above adaptive noise floor to trigger (default 12) */
+    int sound_min_db;           /* absolute minimum threshold in dBFS (default -45) */
+    int sound_hold;             /* seconds above threshold before starting an episode (default 2) */
+    int sound_quiet;            /* seconds below threshold that end an episode (default 10) */
+    int sound_max;              /* cut a sound episode after this many seconds (default 600) */
     const char *seed;           /* randomness kept between starts, so a start never waits on the kernel */
     const char *random_dev;     /* the kernel's random device */
     int getrandom;              /* ask getrandom(2) first; 0 for a kernel whose getrandom misbehaves */
@@ -228,6 +238,30 @@ static void cfg_load(void)
     if (g_cfg.snapshot_max < 16384) g_cfg.snapshot_max = 16384;
     if (g_cfg.motion_quiet < 1) g_cfg.motion_quiet = 1;
     if (g_cfg.motion_max < g_cfg.motion_quiet) g_cfg.motion_max = g_cfg.motion_quiet;
+
+    /* T11: SD-card archive HTTP port. 0 (default) omits `services` at enroll so older coordinators
+     * and cameras without an SD card stay untouched. */
+    g_cfg.archive_port = atoi(cfg_env("ARCHIVE_PORT", "0"));
+    if (g_cfg.archive_port < 0 || g_cfg.archive_port > 65535) g_cfg.archive_port = 0;
+
+    /* T8: sound events from majestic's raw 16-bit LE PCM stream. Off by default so cameras without
+     * a microphone do not wake the audio encoder or poll a 404 endpoint. */
+    g_cfg.sound = atoi(cfg_env("SOUND", "0"));
+    g_cfg.audio_url = cfg_env("AUDIO_URL", "http://127.0.0.1/audio.pcm");
+    g_cfg.audio_rate = atoi(cfg_env("AUDIO_RATE", "8000"));
+    g_cfg.sound_margin = atoi(cfg_env("SOUND_MARGIN", "12"));
+    g_cfg.sound_min_db = atoi(cfg_env("SOUND_MIN_DB", "-45"));
+    g_cfg.sound_hold = atoi(cfg_env("SOUND_HOLD", "2"));
+    g_cfg.sound_quiet = atoi(cfg_env("SOUND_QUIET", "10"));
+    g_cfg.sound_max = atoi(cfg_env("SOUND_MAX", "600"));
+    if (g_cfg.audio_rate < 4000) g_cfg.audio_rate = 4000;
+    if (g_cfg.audio_rate > 48000) g_cfg.audio_rate = 48000;
+    if (g_cfg.sound_margin < 3) g_cfg.sound_margin = 3;
+    if (g_cfg.sound_min_db < -100) g_cfg.sound_min_db = -100;
+    if (g_cfg.sound_min_db > -5) g_cfg.sound_min_db = -5;
+    if (g_cfg.sound_hold < 1) g_cfg.sound_hold = 1;
+    if (g_cfg.sound_quiet < 1) g_cfg.sound_quiet = 1;
+    if (g_cfg.sound_max < g_cfg.sound_quiet) g_cfg.sound_max = g_cfg.sound_quiet;
 
     g_cfg.seed = cfg_env("SEED", "/etc/cerberus/seed");
     g_cfg.random_dev = cfg_env("RANDOM_DEV", "/dev/urandom");
@@ -1417,7 +1451,19 @@ static int enroll(void)
     }
     json_put(body, sizeof body, &n, "\",\"claimCodeHash\":\"", 0);
     json_put(body, sizeof body, &n, hash, 0);
-    json_put(body, sizeof body, &n, "\",\"agentVersion\":\"" CERBERUS_VERSION "\"}", 0);
+    if (g_cfg.archive_port > 0) {
+        char svcs[256];
+        snprintf(svcs, sizeof svcs,
+                 "\",\"services\":[{\"kind\":\"Rtsp\",\"port\":554},"
+                 "{\"kind\":\"Onvif\",\"port\":80},"
+                 "{\"kind\":\"Http\",\"port\":80},"
+                 "{\"kind\":\"Ssh\",\"port\":22},"
+                 "{\"kind\":\"Archive\",\"port\":%d}],\"agentVersion\":\"" CERBERUS_VERSION "\"}",
+                 g_cfg.archive_port);
+        json_put(body, sizeof body, &n, svcs, 0);
+    } else {
+        json_put(body, sizeof body, &n, "\",\"agentVersion\":\"" CERBERUS_VERSION "\"}", 0);
+    }
 
     note("enrolling at %s as %s", url, pub_b64);
     if (http_post_json(url, body, resp, sizeof resp, &status) != 0)
@@ -1959,6 +2005,398 @@ static void events_tick(time_t now)
         episode_end(time(NULL));
 }
 
+/* ------------------------------------------------------------------- sound */
+
+/*
+ * T8: sound events from majestic's raw 16-bit signed LE PCM stream (/audio.pcm).
+ *
+ * The cloud never pulls audio from idle cameras — that would keep a stream open on the hub for
+ * every camera in the fleet. Instead cerberus computes 200 ms RMS in dBFS locally, tracks a slow
+ * adaptive noise floor, and posts signed `kind: "sound"` started/ended episodes over the same
+ * event channel as motion. Off by default (CERBERUS_SOUND=1) so cameras without a microphone stay
+ * silent and untouched.
+ */
+
+/* 10 * log10(mean_sq / 32768^2) in pure C99 so the binary never needs -lm. */
+static double pcm_dbfs(double mean_sq)
+{
+    double x, z, z2, term, ln;
+    int e = 0;
+
+    if (mean_sq <= 1e-12)
+        return -120.0;
+    x = mean_sq / 1073741824.0; /* 32768.0 * 32768.0 */
+    if (x >= 1.0)
+        return 0.0;
+    while (x < 1.0 && e > -40) {
+        x *= 2.0;
+        e--;
+    }
+    z = (x - 1.0) / (x + 1.0);
+    z2 = z * z;
+    term = z;
+    ln = term;
+    term *= z2; ln += term / 3.0;
+    term *= z2; ln += term / 5.0;
+    term *= z2; ln += term / 7.0;
+    term *= z2; ln += term / 9.0;
+    ln *= 2.0;
+    x = 3.010299956639812 * ((double)e + ln / 0.6931471805599453);
+    if (x < -120.0) x = -120.0;
+    if (x > 0.0) x = 0.0;
+    return x;
+}
+
+static struct {
+    mbedtls_net_context net;
+    int connected;
+    int hdr_done;
+    char hdr[1024];
+    size_t hdr_len;
+    time_t next_retry;
+    int warned;
+    int has_carry;
+    unsigned char carry;
+    double sum_sq;
+    int win_count;
+    int floor_init;
+    double floor_db;
+    int loud_wins;
+    double cand_peak;
+    int active;
+    char id[32];
+    time_t started, last_loud;
+    double peak_db, thresh_db;
+} g_snd;
+
+static void sound_close(void)
+{
+    if (g_snd.connected) {
+        mbedtls_net_free(&g_snd.net);
+        g_snd.connected = 0;
+    }
+    g_snd.hdr_done = 0;
+    g_snd.hdr_len = 0;
+    g_snd.has_carry = 0;
+    g_snd.sum_sq = 0.0;
+    g_snd.win_count = 0;
+}
+
+static void sound_ep_post(const char *phase, long duration, double level_db, double thresh_db,
+                          char *resp, size_t resp_sz, int *status)
+{
+    char path[256], body[256];
+
+    if (duration >= 0)
+        snprintf(body, sizeof body,
+                 "{\"eventId\":\"%s\",\"kind\":\"sound\",\"phase\":\"%s\","
+                 "\"durationSec\":%ld,\"levelDb\":%.1f,\"thresholdDb\":%.1f}",
+                 g_snd.id, phase, duration, level_db, thresh_db);
+    else
+        snprintf(body, sizeof body,
+                 "{\"eventId\":\"%s\",\"kind\":\"sound\",\"phase\":\"%s\","
+                 "\"levelDb\":%.1f,\"thresholdDb\":%.1f}",
+                 g_snd.id, phase, level_db, thresh_db);
+    snprintf(path, sizeof path, "/nodes/%s/events", g_node);
+    *status = event_post(path, "event", "application/json", (const unsigned char *)body, strlen(body),
+                         resp, resp_sz);
+}
+
+static void sound_ep_start(time_t now, double peak_db, double thresh_db)
+{
+    static int said_clock, said_refused;
+    unsigned char r[12];
+    char resp[1024];
+    int status, i;
+    long first = -1;
+
+    if (now < 1600000000) {
+        if (!said_clock++) warn_("sound: the clock is not set (no NTP yet?) — events wait for it");
+        return;
+    }
+    if (mbedtls_ctr_drbg_random(drbg(), r, sizeof r) != 0)
+        return;
+    g_snd.id[0] = 's';
+    for (i = 0; i < 12; i++)
+        sprintf(g_snd.id + 1 + i * 2, "%02x", r[i]);
+    g_snd.active = 1;
+    g_snd.started = g_snd.last_loud = now;
+    g_snd.peak_db = peak_db;
+    g_snd.thresh_db = thresh_db;
+
+    if (g_wants_frames != 0)
+        first = snapshot_take();
+
+    sound_ep_post("started", -1, peak_db, thresh_db, resp, sizeof resp, &status);
+    if (status == 200) {
+        int want = (int)json_int(resp, "frames", 0);
+        g_wants_frames = want > 0;
+        note("sound: episode %s (%.1f dBFS > %.1f dBFS)", g_snd.id, peak_db, thresh_db);
+        if (want > 0 && first >= 0) {
+            char fpath[256], scope[96], fresp[512];
+            snprintf(fpath, sizeof fpath, "/nodes/%s/events/%s/frames/0", g_node, g_snd.id);
+            snprintf(scope, sizeof scope, "frame/%s/0", g_snd.id);
+            (void)event_post(fpath, scope, "image/jpeg", g_frame, (size_t)first, fresp, sizeof fresp);
+        }
+    } else if (status == 401) {
+        if (!said_refused++)
+            warn_("sound: the coordinator refused the signature — check the camera's clock");
+    } else if (status == 429) {
+        warn_("sound: too many episodes this hour — raise CERBERUS_SOUND_MARGIN or CERBERUS_SOUND_MIN_DB");
+    } else {
+        warn_("sound: the event was not taken (HTTP %d)", status);
+    }
+}
+
+static void sound_ep_end(time_t now)
+{
+    char resp[512];
+    int status;
+    long duration = (long)(g_snd.last_loud - g_snd.started);
+    if (duration < 0) duration = 0;
+
+    sound_ep_post("ended", duration, g_snd.peak_db, g_snd.thresh_db, resp, sizeof resp, &status);
+    if (status != 200)
+        warn_("sound: the end of episode %s was not taken (HTTP %d)", g_snd.id, status);
+    note("sound: episode %s over after %lds (peak %.1f dBFS)", g_snd.id, duration, g_snd.peak_db);
+    g_snd.active = 0;
+    (void)now;
+}
+
+static void sound_window(double db, time_t now)
+{
+    double thresh;
+
+    if (!g_snd.floor_init) {
+        g_snd.floor_db = db;
+        if (g_snd.floor_db < -100.0) g_snd.floor_db = -100.0;
+        if (g_snd.floor_db > -20.0) g_snd.floor_db = -20.0;
+        g_snd.floor_init = 1;
+    }
+
+    thresh = g_snd.floor_db + (double)g_cfg.sound_margin;
+    if (thresh < (double)g_cfg.sound_min_db)
+        thresh = (double)g_cfg.sound_min_db;
+
+    if (db >= thresh) {
+        if (g_snd.active) {
+            g_snd.last_loud = now;
+            if (db > g_snd.peak_db) g_snd.peak_db = db;
+        } else {
+            if (g_snd.loud_wins == 0 || db > g_snd.cand_peak)
+                g_snd.cand_peak = db;
+            g_snd.loud_wins++;
+            if (g_snd.loud_wins >= g_cfg.sound_hold * 5) {
+                g_snd.loud_wins = 0;
+                if (g_event_ready)
+                    sound_ep_start(now, g_snd.cand_peak, thresh);
+            }
+        }
+    } else {
+        g_snd.loud_wins = 0;
+        g_snd.cand_peak = -120.0;
+        if (db < g_snd.floor_db)
+            g_snd.floor_db = g_snd.floor_db * 0.8 + db * 0.2;
+        else if (!g_snd.active)
+            g_snd.floor_db += 0.02;
+        if (g_snd.floor_db < -100.0) g_snd.floor_db = -100.0;
+        if (g_snd.floor_db > -10.0) g_snd.floor_db = -10.0;
+    }
+}
+
+static void sound_feed(const unsigned char *data, size_t len, time_t now)
+{
+    int win_samples = g_cfg.audio_rate / 5; /* 200 ms */
+    size_t i = 0;
+
+    if (win_samples < 1) win_samples = 1;
+    while (i < len) {
+        unsigned char lo, hi;
+        int16_t s;
+        if (g_snd.has_carry) {
+            lo = g_snd.carry;
+            hi = data[i++];
+            g_snd.has_carry = 0;
+        } else if (i + 1 < len) {
+            lo = data[i++];
+            hi = data[i++];
+        } else {
+            g_snd.carry = data[i++];
+            g_snd.has_carry = 1;
+            break;
+        }
+        s = (int16_t)((uint16_t)lo | ((uint16_t)hi << 8));
+        g_snd.sum_sq += (double)s * (double)s;
+        if (++g_snd.win_count >= win_samples) {
+            double db = pcm_dbfs(g_snd.sum_sq / (double)g_snd.win_count);
+            g_snd.sum_sq = 0.0;
+            g_snd.win_count = 0;
+            sound_window(db, now);
+        }
+    }
+}
+
+static void sound_connect(time_t now)
+{
+    int tls = 0, n, rc;
+    char host[256], port[16], path[512], auth[192], head[1024];
+    size_t sent = 0;
+
+    if (!g_cfg.events || !g_cfg.sound || !g_event_ready || g_snd.connected || now < g_snd.next_retry)
+        return;
+
+    if (url_split(g_cfg.audio_url, &tls, host, sizeof host, port, sizeof port,
+                  path, sizeof path, auth, sizeof auth) != 0 || tls) {
+        if (!g_snd.warned++)
+            warn_("CERBERUS_AUDIO_URL must be plain http:// (majestic's /audio.pcm)");
+        g_snd.next_retry = now + 300;
+        return;
+    }
+
+    mbedtls_net_init(&g_snd.net);
+    if ((rc = mbedtls_net_connect(&g_snd.net, host, port, MBEDTLS_NET_PROTO_TCP)) != 0) {
+        if (!g_snd.warned++)
+            warn_("sound: cannot connect to %s:%s (-0x%04x) — retrying", host, port, (unsigned)-rc);
+        g_snd.next_retry = now + 30;
+        return;
+    }
+
+    n = snprintf(head, sizeof head,
+                 "GET %s HTTP/1.1\r\n"
+                 "Host: %s\r\n"
+                 "User-Agent: cerberus/" CERBERUS_VERSION "\r\n"
+                 "%s%s%s"
+                 "Connection: close\r\n\r\n",
+                 path, host,
+                 auth[0] ? "Authorization: Basic " : "", auth, auth[0] ? "\r\n" : "");
+    if (n <= 0 || (size_t)n >= sizeof head) {
+        mbedtls_net_free(&g_snd.net);
+        g_snd.next_retry = now + 300;
+        return;
+    }
+    while (sent < (size_t)n) {
+        rc = mbedtls_net_send(&g_snd.net, (const unsigned char *)head + sent, (size_t)n - sent);
+        if (rc <= 0) {
+            mbedtls_net_free(&g_snd.net);
+            g_snd.next_retry = now + 30;
+            return;
+        }
+        sent += (size_t)rc;
+    }
+    if (mbedtls_net_set_nonblock(&g_snd.net) != 0) {
+        mbedtls_net_free(&g_snd.net);
+        g_snd.next_retry = now + 30;
+        return;
+    }
+    g_snd.connected = 1;
+    g_snd.hdr_done = 0;
+    g_snd.hdr_len = 0;
+    g_snd.has_carry = 0;
+}
+
+static void sound_read(time_t now)
+{
+    unsigned char buf[4096];
+    int iter, n;
+
+    for (iter = 0; iter < 8 && g_snd.connected; iter++) {
+        n = mbedtls_net_recv(&g_snd.net, buf, sizeof buf);
+        if (n == MBEDTLS_ERR_SSL_WANT_READ)
+            break;
+        if (n <= 0) {
+            sound_close();
+            g_snd.next_retry = now + 5;
+            break;
+        }
+        if (!g_snd.hdr_done) {
+            size_t room = sizeof g_snd.hdr - 1 - g_snd.hdr_len;
+            size_t take = (size_t)n < room ? (size_t)n : room;
+            char *end;
+            memcpy(g_snd.hdr + g_snd.hdr_len, buf, take);
+            g_snd.hdr_len += take;
+            g_snd.hdr[g_snd.hdr_len] = 0;
+            end = strstr(g_snd.hdr, "\r\n\r\n");
+            if (!end) {
+                if (g_snd.hdr_len >= sizeof g_snd.hdr - 1) {
+                    sound_close();
+                    g_snd.next_retry = now + 30;
+                }
+                continue;
+            }
+            if (g_snd.hdr_len < 12 || strncmp(g_snd.hdr, "HTTP/1.", 7) != 0 || atoi(g_snd.hdr + 9) != 200) {
+                int st = g_snd.hdr_len >= 12 ? atoi(g_snd.hdr + 9) : 0;
+                if (!g_snd.warned++) {
+                    if (st == 401 || st == 403)
+                        warn_("sound: majestic wants a password for /audio.pcm — put it in cerberus_audio_url");
+                    else
+                        warn_("sound: majestic returned HTTP %d for /audio.pcm (is audio enabled?)", st);
+                }
+                sound_close();
+                g_snd.next_retry = now + 30;
+                break;
+            }
+            g_snd.hdr_done = 1;
+            g_snd.warned = 0;
+            {
+                size_t hdr_bytes = (size_t)((end + 4) - g_snd.hdr);
+                size_t extra_in_hdr = g_snd.hdr_len - hdr_bytes;
+                if (extra_in_hdr > 0)
+                    sound_feed((const unsigned char *)(end + 4), extra_in_hdr, now);
+                if ((size_t)n > take)
+                    sound_feed(buf + take, (size_t)n - take, now);
+            }
+        } else {
+            sound_feed(buf, (size_t)n, now);
+        }
+    }
+}
+
+static void sound_tick(time_t now)
+{
+    if (!g_cfg.events || !g_cfg.sound)
+        return;
+    if (!g_snd.connected)
+        sound_connect(now);
+    if (g_snd.active &&
+        (now - g_snd.last_loud >= g_cfg.sound_quiet || now - g_snd.started >= g_cfg.sound_max))
+        sound_ep_end(now);
+}
+
+static void watch_wait(unsigned sec)
+{
+    time_t deadline = time(NULL) + (time_t)sec;
+
+    while (!g_stop && !g_motion) {
+        time_t now = time(NULL);
+        long rem = (long)(deadline - now);
+        if (rem <= 0)
+            break;
+        if (g_snd.active && rem > 1)
+            rem = 1;
+        if (!g_snd.connected) {
+            sleep((unsigned)rem);
+            break;
+        }
+        {
+            fd_set rfds;
+            struct timeval tv;
+            int rc;
+            FD_ZERO(&rfds);
+            FD_SET(g_snd.net.fd, &rfds);
+            tv.tv_sec = rem;
+            tv.tv_usec = 0;
+            rc = select(g_snd.net.fd + 1, &rfds, NULL, NULL, &tv);
+            if (rc > 0 && FD_ISSET(g_snd.net.fd, &rfds)) {
+                sound_read(time(NULL));
+                if (g_snd.active)
+                    break;
+            } else if (rc <= 0) {
+                break;
+            }
+        }
+    }
+}
+
 /*
  * The hook majestic runs. Ours only wakes the agent — and checks that the pid in the pidfile is
  * still us before signalling it, because a pid outlives the process it named, and SIGUSR1 kills
@@ -2388,15 +2826,22 @@ static int watch(void)
             next_beat = time(NULL) + g_cfg.heartbeat;
         }
 
-        if (g_cfg.events)
-            events_tick(time(NULL));
+        if (g_cfg.events) {
+            time_t ev_now = time(NULL);
+            events_tick(ev_now);
+            sound_tick(ev_now);
+        }
 
         /* A second at a time while an episode runs: frames go out every second, and the hook's
-         * signal cuts any sleep short anyway. */
-        if (!g_stop && !g_motion) sleep(g_ep.active ? 1u : (unsigned)tick);
+         * signal (or incoming PCM audio when sound detection is on) cuts any wait short anyway. */
+        if (!g_stop && !g_motion)
+            watch_wait((g_ep.active || g_snd.active) ? 1u : (unsigned)tick);
     }
     if (g_ep.active)
         episode_end(time(NULL));
+    if (g_snd.active)
+        sound_ep_end(time(NULL));
+    sound_close();
     note("stopping");
     return 0;
 }
@@ -2538,6 +2983,14 @@ static const char g_init_tail[] =
     "# Motion events: on by default. cerberus_snapshot_url carries majestic's password when it has one.\n"
     "export CERBERUS_EVENTS=\"$(uenv events)\"\n"
     "export CERBERUS_SNAPSHOT_URL=\"$(uenv snapshot_url)\"\n"
+    "# Sound events (off by default) and SD-card archive HTTP port (0 = omit Archive service).\n"
+    "export CERBERUS_SOUND=\"$(uenv sound)\"\n"
+    "export CERBERUS_AUDIO_URL=\"$(uenv audio_url)\"\n"
+    "export CERBERUS_AUDIO_RATE=\"$(uenv audio_rate)\"\n"
+    "export CERBERUS_SOUND_MARGIN=\"$(uenv sound_margin)\"\n"
+    "export CERBERUS_SOUND_MIN_DB=\"$(uenv sound_min_db)\"\n"
+    "export CERBERUS_SOUND_HOLD=\"$(uenv sound_hold)\"\n"
+    "export CERBERUS_ARCHIVE_PORT=\"$(uenv archive_port)\"\n"
     "CERBERUS_IFACE=$(uenv iface)\n"
     "export CERBERUS_IFACE=${CERBERUS_IFACE:-wg0}\n"
     "\n"
@@ -2674,7 +3127,8 @@ static int cmd_clean(void)
         "node_id", "overlay_ip", "hub_endpoint", "hub_pubkey", "allowed_ips", "network_subnet",
         "hub_ip", "claim_code", "device_key", "device_pubkey", "api", "enrollment_token", "hostname", "kind", "iface",
         "subnet", "ca", "heartbeat", "ping_target", "ping_interval", "ping_timeout", "ping_fails",
-        "events", "snapshot_url",
+        "events", "snapshot_url", "sound", "audio_url", "audio_rate", "sound_margin",
+        "sound_min_db", "sound_hold", "archive_port",
         NULL
     };
     char self[1024], word[4200];
@@ -2756,6 +3210,16 @@ static void usage(void)
         "  CERBERUS_MOTION_HOOK        the script majestic runs on motion  [/usr/sbin/motion.sh]\n"
         "  CERBERUS_MOTION_QUIET       seconds without motion that end an episode  [10]\n"
         "  CERBERUS_MOTION_MAX         an episode is cut after this many seconds  [600]\n"
+        "  CERBERUS_SOUND=1            detect sound episodes from majestic's PCM stream  [0]\n"
+        "  CERBERUS_AUDIO_URL          majestic's 16-bit LE PCM stream, user:pass@ allowed\n"
+        "                              [http://127.0.0.1/audio.pcm]\n"
+        "  CERBERUS_AUDIO_RATE         PCM sample rate in Hz  [8000]\n"
+        "  CERBERUS_SOUND_MARGIN       dB above adaptive noise floor to trigger  [12]\n"
+        "  CERBERUS_SOUND_MIN_DB       absolute minimum threshold in dBFS  [-45]\n"
+        "  CERBERUS_SOUND_HOLD         seconds above threshold before starting an episode  [2]\n"
+        "  CERBERUS_SOUND_QUIET        seconds below threshold that end an episode  [10]\n"
+        "  CERBERUS_SOUND_MAX          a sound episode is cut after this many seconds  [600]\n"
+        "  CERBERUS_ARCHIVE_PORT       SD-card archive HTTP port to advertise at enroll; 0 omits  [0]\n"
         "  CERBERUS_PIDFILE            where the hook finds the agent  [/var/run/cerberus.pid]\n"
         "  CERBERUS_SEED               randomness kept between starts  [/etc/cerberus/seed]\n"
         "  CERBERUS_RANDOM_DEV         the kernel's random device  [/dev/urandom]\n"
