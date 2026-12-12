@@ -2362,41 +2362,6 @@ static void sound_tick(time_t now)
         sound_ep_end(now);
 }
 
-static void watch_wait(unsigned sec)
-{
-    time_t deadline = time(NULL) + (time_t)sec;
-
-    while (!g_stop && !g_motion) {
-        time_t now = time(NULL);
-        long rem = (long)(deadline - now);
-        if (rem <= 0)
-            break;
-        if (g_snd.active && rem > 1)
-            rem = 1;
-        if (!g_snd.connected) {
-            sleep((unsigned)rem);
-            break;
-        }
-        {
-            fd_set rfds;
-            struct timeval tv;
-            int rc;
-            FD_ZERO(&rfds);
-            FD_SET(g_snd.net.fd, &rfds);
-            tv.tv_sec = rem;
-            tv.tv_usec = 0;
-            rc = select(g_snd.net.fd + 1, &rfds, NULL, NULL, &tv);
-            if (rc > 0 && FD_ISSET(g_snd.net.fd, &rfds)) {
-                sound_read(time(NULL));
-                if (g_snd.active)
-                    break;
-            } else if (rc <= 0) {
-                break;
-            }
-        }
-    }
-}
-
 /*
  * The hook majestic runs. Ours only wakes the agent — and checks that the pid in the pidfile is
  * still us before signalling it, because a pid outlives the process it named, and SIGUSR1 kills
@@ -2701,6 +2666,41 @@ static void apply_directive(const char *json)
 
 static volatile sig_atomic_t g_stop;
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
+
+static void watch_wait(unsigned sec)
+{
+    time_t deadline = time(NULL) + (time_t)sec;
+
+    while (!g_stop && !g_motion) {
+        time_t now = time(NULL);
+        long rem = (long)(deadline - now);
+        if (rem <= 0)
+            break;
+        if (g_snd.active && rem > 1)
+            rem = 1;
+        if (!g_snd.connected) {
+            sleep((unsigned)rem);
+            break;
+        }
+        {
+            fd_set rfds;
+            struct timeval tv;
+            int rc;
+            FD_ZERO(&rfds);
+            FD_SET(g_snd.net.fd, &rfds);
+            tv.tv_sec = rem;
+            tv.tv_usec = 0;
+            rc = select(g_snd.net.fd + 1, &rfds, NULL, NULL, &tv);
+            if (rc > 0 && FD_ISSET(g_snd.net.fd, &rfds)) {
+                sound_read(time(NULL));
+                if (g_snd.active)
+                    break;
+            } else if (rc <= 0) {
+                break;
+            }
+        }
+    }
+}
 
 /*
  * Ставятся до энролла, а не в watch(): между стартом и watch() может пройти сколько угодно времени,
