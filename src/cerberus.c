@@ -1724,7 +1724,7 @@ static void n3n_down(void)
 
 static int n3n_apply(void)
 {
-    char ip[64], comm[64], ckey[128], sn[256], user[64], pass[128], cipher[32], conf[1024];
+    char ip[64], comm[64], ckey[128], sn[256], user[64], pass[128], cipher[32], conf[2048];
     const char *subnet, *gwip, *dev;
     int fd, n;
     pid_t pid;
@@ -1889,10 +1889,13 @@ static void camex_down(void)
 static void split_host_port(const char *ep, char *host, size_t host_sz, char *port, size_t port_sz)
 {
     const char *colon = strrchr(ep, ':');
-    size_t hlen;
+    size_t hlen, plen;
 
     if (!colon || colon == ep || !colon[1]) {
-        snprintf(host, host_sz, "%s", ep);
+        hlen = strlen(ep);
+        if (hlen >= host_sz) hlen = host_sz - 1;
+        memcpy(host, ep, hlen);
+        host[hlen] = 0;
         snprintf(port, port_sz, "5800");
         return;
     }
@@ -1900,7 +1903,10 @@ static void split_host_port(const char *ep, char *host, size_t host_sz, char *po
     if (hlen >= host_sz) hlen = host_sz - 1;
     memcpy(host, ep, hlen);
     host[hlen] = 0;
-    snprintf(port, port_sz, "%s", colon + 1);
+    plen = strlen(colon + 1);
+    if (plen >= port_sz) plen = port_sz - 1;
+    memcpy(port, colon + 1, plen);
+    port[plen] = 0;
 }
 
 static int camex_apply(void)
@@ -3224,8 +3230,11 @@ static void apply_directive(const char *json)
     if (rotated && link_apply(1) != 0)
         warn_("could not apply the rotated join material; the stale-handshake path will retry");
 
-    if (g_cfg.events && json_str(json, "eventKey", fresh, sizeof fresh) && fresh[0])
-        event_key_update(fresh);
+    if (g_cfg.events) {
+        char evkey[64];
+        if (json_str(json, "eventKey", evkey, sizeof evkey) && evkey[0])
+            event_key_update(evkey);
+    }
 
     if (!json_str(json, "command", command, sizeof command))
         return;
