@@ -758,7 +758,7 @@ check "and the script runs that binary" \
 # ------------------------------------------------------------------ n3n fabric
 section "n3n fabric"
 ctl fabric '{"fabric":"N3n","tokenMaxUses":20,"join":{"overlayIp":"10.81.5.7","community":"c_test_comm","communityKey":"k_secret_key","supernodeEndpoint":"sn1.example:7654","networkSubnet":"10.81.5.0/24","gatewayOverlayIp":"10.81.5.1","username":"n_cam1","password":"p_secret","cipher":"ChaCha20","keyGeneration":1}}'
-CERBERUS_STORE=file:$T/n3n.env CERBERUS_ENROLLMENT_TOKEN=$TOK $A enroll >n3n-enroll.log 2>&1
+CERBERUS_STORE=file:$T/n3n.env CERBERUS_ENROLLMENT_TOKEN=$TOKEN $A enroll >n3n-enroll.log 2>&1
 check "n3n enroll persists fabric=N3n" "$(sv cerberus_fabric n3n.env)" "N3n"
 check "n3n enroll persists community" "$(sv cerberus_n3n_community n3n.env)" "c_test_comm"
 check "n3n enroll persists supernode" "$(sv cerberus_n3n_supernode n3n.env)" "sn1.example:7654"
@@ -800,7 +800,7 @@ check "n3n teardown removes conf file" "$(yes_if test -e $T/n3n-live.conf)" "no"
 # ------------------------------------------------------------------ camex fabric
 section "camex fabric"
 ctl fabric '{"fabric":"Camex","tokenMaxUses":30,"join":{"overlayIp":"10.81.6.9","serverEndpoint":"camex1.example:5800","serverPublicKey":"pub_camex_1","clientId":"node_camex_1","psk":"base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","networkSubnet":"10.81.6.0/24","gatewayOverlayIp":"10.200.0.1","transport":"tcp","keyGeneration":1}}'
-CERBERUS_STORE=file:$T/camex.env CERBERUS_ENROLLMENT_TOKEN=$TOK $A enroll >camex-enroll.log 2>&1
+CERBERUS_STORE=file:$T/camex.env CERBERUS_ENROLLMENT_TOKEN=$TOKEN $A enroll >camex-enroll.log 2>&1
 check "camex enroll persists fabric=Camex" "$(sv cerberus_fabric camex.env)" "Camex"
 check "camex enroll persists endpoint" "$(sv cerberus_camex_endpoint camex.env)" "camex1.example:5800"
 check "camex enroll persists transport" "$(sv cerberus_camex_transport camex.env)" "tcp"
