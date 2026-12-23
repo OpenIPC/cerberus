@@ -41,6 +41,7 @@ STATE = {
     "token": "",
     "token_uses": 0,
     "token_max_uses": 1,
+    "fabric": "Wireguard",
     "nodes": {},          # nodeId -> {"pub": ..., "claimCodeHash": ...}
     "join": {},
     "command": None,
@@ -104,7 +105,7 @@ def verified(node, scope, headers, raw):
 
 
 def join_material():
-    return dict(STATE["join"], kind="Wireguard")
+    return dict(STATE["join"], kind=STATE["fabric"])
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -182,6 +183,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/_test/join":
             STATE["join"].update(body)
             return 200, join_material()
+        if self.path == "/_test/fabric":
+            if "fabric" in body:
+                STATE["fabric"] = body["fabric"]
+            if "join" in body:
+                STATE["join"] = dict(body["join"])
+            if "tokenMaxUses" in body:
+                STATE["token_max_uses"] = int(body["tokenMaxUses"])
+            return 200, join_material()
         if self.path == "/_test/forget":
             STATE["nodes"].clear()
             return 200, {}
@@ -215,7 +224,7 @@ class Handler(BaseHTTPRequestHandler):
         return 200, {
             "nodeId": node,
             "networkId": "net_test",
-            "fabric": "Wireguard",
+            "fabric": STATE["fabric"],
             "join": join_material(),
         }
 
