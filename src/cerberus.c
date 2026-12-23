@@ -71,7 +71,7 @@
 
 /* The version of every build, release builds included (#32); `make VERSION=...` overrides it for a test build. */
 #ifndef CERBERUS_VERSION
-#define CERBERUS_VERSION "0.3.5"
+#define CERBERUS_VERSION "0.3.6"
 #endif
 
 /* Where the errors are decoded. Printed after every fatal one: the reader is on a camera
@@ -167,6 +167,10 @@ struct cfg {
     const char *seed;           /* randomness kept between starts, so a start never waits on the kernel */
     const char *random_dev;     /* the kernel's random device */
     int getrandom;              /* ask getrandom(2) first; 0 for a kernel whose getrandom misbehaves */
+    const char *n3n_bin;        /* external n3n-edge binary (GPL — spawned as a child process, never linked) */
+    const char *n3n_iface;      /* n3n TAP interface name */
+    const char *n3n_conf;       /* temporary 0600 INI config path for n3n-edge */
+    const char *n3n_fed_pubkey; /* optional n3n federation public key */
 };
 
 static struct cfg g_cfg;
@@ -254,6 +258,10 @@ static void cfg_load(void)
     g_cfg.sound_hold = atoi(cfg_env("SOUND_HOLD", "2"));
     g_cfg.sound_quiet = atoi(cfg_env("SOUND_QUIET", "10"));
     g_cfg.sound_max = atoi(cfg_env("SOUND_MAX", "600"));
+    g_cfg.n3n_bin = cfg_env("N3N_BIN", "n3n-edge");
+    g_cfg.n3n_iface = cfg_env("N3N_IFACE", "n3n0");
+    g_cfg.n3n_conf = cfg_env("N3N_CONF", "/var/run/cerberus-n3n.conf");
+    g_cfg.n3n_fed_pubkey = cfg_env("N3N_FEDERATION_PUBKEY", "");
     if (g_cfg.audio_rate < 4000) g_cfg.audio_rate = 4000;
     if (g_cfg.audio_rate > 48000) g_cfg.audio_rate = 48000;
     if (g_cfg.sound_margin < 3) g_cfg.sound_margin = 3;
@@ -901,8 +909,9 @@ static void store_unset_both(const char *suffix)
 static void store_forget_enrollment(void)
 {
     static const char *suffixes[] = {
-        "node_id", "overlay_ip", "hub_endpoint", "hub_pubkey", "allowed_ips", "network_subnet",
-        "hub_ip", NULL
+        "node_id", "fabric", "overlay_ip", "hub_endpoint", "hub_pubkey", "allowed_ips", "network_subnet",
+        "hub_ip", "n3n_community", "n3n_key", "n3n_supernode", "n3n_gateway_ip", "n3n_user",
+        "n3n_password", "n3n_cipher", "n3n_gen", NULL
     };
     int i;
 
@@ -1245,6 +1254,19 @@ static int json_str(const char *json, const char *key, char *out, size_t out_sz)
     return 1;
 }
 
+/* Flat JSON number field; `fallback` when absent. Same contract as json_str. */
+static long json_int(const char *json, const char *key, long fallback)
+{
+    char pat[64];
+    const char *p;
+
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    p = strstr(json, pat);
+    if (!p || !(p = strchr(p + strlen(pat), ':'))) return fallback;
+    while (*++p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') { }
+    return (*p == '-' || (*p >= '0' && *p <= '9')) ? strtol(p, NULL, 10) : fallback;
+}
+
 /*
  * Appends `in` to the JSON text being built in out[0..*n], escaped as the inside of a string literal
  * when `esc` is set: `"` and `\` escaped, control characters as \u00XX. Hostnames are typed by people
@@ -1474,8 +1496,58 @@ static int enroll(void)
     }
 
     if (!json_str(resp, "nodeId", node, sizeof node) ||
-        !json_str(resp, "overlayIp", ip, sizeof ip) ||
-        !json_str(resp, "hubEndpoint", ep, sizeof ep) ||
+        !json_str(resp, "overlayIp", ip, sizeof ip)) {
+        warn_("enroll response missing join material: %s", resp);
+        return 1;
+    }
+
+    /* Подсеть своей сети. Её может не быть — координатор старше арендаторов; тогда работает CERBERUS_SUBNET. */
+    if (!json_str(resp, "networkSubnet", subnet, sizeof subnet)) subnet[0] = 0;
+
+    {
+        char jkind[32], fab[32];
+        int is_n3n = (json_str(resp, "fabric", fab, sizeof fab) && !strcmp(fab, "N3n"))
+            || (json_str(resp, "kind", jkind, sizeof jkind) && !strcmp(jkind, "N3n"));
+
+        if (is_n3n) {
+            char comm[64], ckey[128], sn[256], gwip[64], user[64], pass[128], cipher[32], gen_s[24];
+            long gen;
+
+            if (!json_str(resp, "community", comm, sizeof comm) ||
+                !json_str(resp, "communityKey", ckey, sizeof ckey) ||
+                !json_str(resp, "supernodeEndpoint", sn, sizeof sn)) {
+                warn_("enroll response missing n3n join material: %s", resp);
+                return 1;
+            }
+            if (!json_str(resp, "gatewayOverlayIp", gwip, sizeof gwip)) gwip[0] = 0;
+            if (!json_str(resp, "username", user, sizeof user)) user[0] = 0;
+            if (!json_str(resp, "password", pass, sizeof pass)) pass[0] = 0;
+            if (!json_str(resp, "cipher", cipher, sizeof cipher) || !cipher[0])
+                snprintf(cipher, sizeof cipher, "ChaCha20");
+            gen = json_int(resp, "keyGeneration", 1);
+            snprintf(gen_s, sizeof gen_s, "%ld", gen);
+
+            store_set("cerberus_node_id", node);
+            store_set("cerberus_fabric", "N3n");
+            store_set("cerberus_overlay_ip", ip);
+            store_set("cerberus_n3n_community", comm);
+            store_set("cerberus_n3n_key", ckey);
+            store_set("cerberus_n3n_supernode", sn);
+            if (gwip[0]) store_set("cerberus_n3n_gateway_ip", gwip);
+            if (user[0]) store_set("cerberus_n3n_user", user);
+            if (pass[0]) store_set("cerberus_n3n_password", pass);
+            store_set("cerberus_n3n_cipher", cipher);
+            store_set("cerberus_n3n_gen", gen_s);
+            if (subnet[0]) store_set("cerberus_network_subnet", subnet);
+
+            note("enrolled as %s (n3n), overlay %s/%s via supernode %s", node, ip, subnet[0] ? subnet : "?", sn);
+            note("claim code: %.4s-%.4s-%.4s — enter it in the panel to bind this camera to an account",
+                 code, code + 4, code + 8);
+            return 0;
+        }
+    }
+
+    if (!json_str(resp, "hubEndpoint", ep, sizeof ep) ||
         !json_str(resp, "hubPublicKey", hubkey, sizeof hubkey)) {
         warn_("enroll response missing join material: %s", resp);
         return 1;
@@ -1483,14 +1555,12 @@ static int enroll(void)
     if (!json_str(resp, "allowedIps", allowed, sizeof allowed))
         snprintf(allowed, sizeof allowed, "%s/32", ip);
 
-    /* Подсеть своей сети и адрес хаба. Их может не быть — координатор старше арендаторов; тогда
-     * работает CERBERUS_SUBNET, как и раньше. */
-    if (!json_str(resp, "networkSubnet", subnet, sizeof subnet)) subnet[0] = 0;
     if (!json_str(resp, "hubOverlayIp", hubip, sizeof hubip)) hubip[0] = 0;
 
     /* Persist before touching the interface: a camera that got a peer on the hub and then lost the
      * material would re-enroll on the next boot with a token already spent. */
     store_set("cerberus_node_id", node);
+    store_set("cerberus_fabric", "Wireguard");
     store_set("cerberus_overlay_ip", ip);
     store_set("cerberus_hub_endpoint", ep);
     store_set("cerberus_hub_pubkey", hubkey);
@@ -1544,11 +1614,192 @@ static const char *hub_overlay_ip(void)
     return "";
 }
 
+static int is_n3n_fabric(void)
+{
+    char fab[32];
+    return store_get("cerberus_fabric", fab, sizeof fab) && !strcmp(fab, "N3n");
+}
+
+static const char *n3n_gateway_ip(void)
+{
+    static char gwip[64];
+    if (store_get("cerberus_n3n_gateway_ip", gwip, sizeof gwip) && gwip[0])
+        return gwip;
+    return "";
+}
+
+/*
+ * n3n data plane: spawns `n3n-edge` as a separate external process (n3n is GPL and must never be
+ * linked into cerberus). Secrets live in a 0600 INI file (`CERBERUS_N3N_CONF`), never in argv,
+ * and the file is unlinked when the process stops.
+ */
+static pid_t g_n3n_pid;
+
+static void sleep_ms(long ms)
+{
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+static int n3n_alive(void)
+{
+    int st = 0;
+    pid_t r;
+
+    if (g_n3n_pid <= 0) return 0;
+    r = waitpid(g_n3n_pid, &st, WNOHANG);
+    if (r == 0) return 1;
+    g_n3n_pid = 0;
+    return 0;
+}
+
+static void n3n_down(void)
+{
+    int i, st = 0;
+
+    if (g_n3n_pid > 0) {
+        kill(g_n3n_pid, SIGTERM);
+        for (i = 0; i < 30; i++) {
+            if (waitpid(g_n3n_pid, &st, WNOHANG) != 0) {
+                g_n3n_pid = 0;
+                break;
+            }
+            sleep_ms(100);
+        }
+        if (g_n3n_pid > 0) {
+            kill(g_n3n_pid, SIGKILL);
+            waitpid(g_n3n_pid, &st, 0);
+            g_n3n_pid = 0;
+        }
+    }
+    if (*g_cfg.n3n_conf)
+        unlink(g_cfg.n3n_conf);
+}
+
+static int n3n_apply(void)
+{
+    char ip[64], comm[64], ckey[128], sn[256], user[64], pass[128], cipher[32], conf[1024];
+    const char *subnet, *gwip, *dev;
+    int fd, n;
+    pid_t pid;
+
+    if (!store_get("cerberus_overlay_ip", ip, sizeof ip) ||
+        !store_get("cerberus_n3n_community", comm, sizeof comm) ||
+        !store_get("cerberus_n3n_key", ckey, sizeof ckey) ||
+        !store_get("cerberus_n3n_supernode", sn, sizeof sn)) {
+        warn_("no stored n3n join material — run `cerberus enroll` first");
+        return 1;
+    }
+    if (!store_get("cerberus_n3n_user", user, sizeof user)) user[0] = 0;
+    if (!store_get("cerberus_n3n_password", pass, sizeof pass)) pass[0] = 0;
+    if (!store_get("cerberus_n3n_cipher", cipher, sizeof cipher) || !cipher[0])
+        snprintf(cipher, sizeof cipher, "ChaCha20");
+
+    subnet = node_subnet();
+    gwip = n3n_gateway_ip();
+    dev = *g_cfg.n3n_iface ? g_cfg.n3n_iface : "n3n0";
+
+    n3n_down();
+
+    n = snprintf(conf, sizeof conf,
+        "[community]\n"
+        "name=%s\n"
+        "key=%s\n"
+        "cipher=%s\n"
+        "supernode=%s\n"
+        "\n"
+        "[auth]\n"
+        "password=%s\n"
+        "%s%s%s"
+        "\n"
+        "[connection]\n"
+        "description=%s\n"
+        "\n"
+        "[tuntap]\n"
+        "name=%s\n"
+        "address=%s/32\n"
+        "address_mode=static\n"
+        "\n"
+        "[daemon]\n"
+        "background=false\n",
+        comm, ckey, cipher, sn,
+        pass,
+        *g_cfg.n3n_fed_pubkey ? "pubkey=" : "",
+        *g_cfg.n3n_fed_pubkey ? g_cfg.n3n_fed_pubkey : "",
+        *g_cfg.n3n_fed_pubkey ? "\n" : "",
+        user,
+        dev, ip);
+    if (n <= 0 || (size_t)n >= sizeof conf) {
+        warn_("n3n config does not fit in %u bytes", (unsigned)sizeof conf);
+        return 1;
+    }
+
+    if (g_cfg.dry_run) {
+        fprintf(stderr, "cerberus: [dry-run] %s -c %s (iface=%s ip=%s/32 community=%s supernode=%s)\n",
+                g_cfg.n3n_bin, g_cfg.n3n_conf, dev, ip, comm, sn);
+    } else {
+        mkparent(g_cfg.n3n_conf);
+        fd = open(g_cfg.n3n_conf, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) {
+            warn_("cannot write %s: %s", g_cfg.n3n_conf, strerror(errno));
+            return 1;
+        }
+        if (fchmod(fd, 0600) != 0 || write(fd, conf, (size_t)n) != (ssize_t)n) {
+            warn_("failed writing %s: %s", g_cfg.n3n_conf, strerror(errno));
+            close(fd);
+            unlink(g_cfg.n3n_conf);
+            return 1;
+        }
+        close(fd);
+
+        pid = fork();
+        if (pid < 0) {
+            warn_("fork for %s failed: %s", g_cfg.n3n_bin, strerror(errno));
+            unlink(g_cfg.n3n_conf);
+            return 1;
+        }
+        if (pid == 0) {
+            int nullfd = open("/dev/null", O_RDONLY);
+            if (nullfd >= 0) {
+                dup2(nullfd, STDIN_FILENO);
+                if (nullfd > STDERR_FILENO) close(nullfd);
+            }
+            execlp(g_cfg.n3n_bin, g_cfg.n3n_bin, "-c", g_cfg.n3n_conf, (char *)NULL);
+            fprintf(stderr, "cerberus: exec %s failed: %s\n", g_cfg.n3n_bin, strerror(errno));
+            _exit(127);
+        }
+        g_n3n_pid = pid;
+        sleep_ms(500);
+        if (!n3n_alive()) {
+            warn_("%s exited immediately — check binary, /dev/net/tun, and credentials", g_cfg.n3n_bin);
+            unlink(g_cfg.n3n_conf);
+            return 1;
+        }
+    }
+
+    /* Routes over the /32 TAP: host route to the cloud gateway first, then the tenant subnet via it. */
+    if (*gwip) {
+        runf("ip route replace %s/32 dev %s", gwip, dev);
+        if (*subnet)
+            runf("ip route replace %s via %s dev %s", subnet, gwip, dev);
+    } else if (*subnet) {
+        runf("ip route replace %s dev %s", subnet, dev);
+    }
+
+    note("overlay up (n3n): %s in %s on %s via supernode %s", ip, subnet, dev, sn);
+    return 0;
+}
+
 static int link_apply(int flush)
 {
     char ip[64], ep[256], hubkey[64], keypath[256];
     const char *subnet, *hubip;
     int rc;
+
+    if (is_n3n_fabric())
+        return n3n_apply();
 
     if (!store_get("cerberus_overlay_ip", ip, sizeof ip) ||
         !store_get("cerberus_hub_endpoint", ep, sizeof ep) ||
@@ -1605,6 +1856,11 @@ static int link_up(void)
  */
 static int link_reset(void)
 {
+    if (is_n3n_fabric()) {
+        warn_("rebuilding n3n tunnel %s from scratch", g_cfg.n3n_iface);
+        n3n_down();
+        return n3n_apply();
+    }
     warn_("rebuilding %s from scratch", g_cfg.iface);
     runf("ip link del dev %s", g_cfg.iface);
     return link_apply(1);
@@ -1644,6 +1900,11 @@ static const char *ping_target(void)
     unsigned long net;
 
     if (*g_cfg.ping_target) return g_cfg.ping_target;
+
+    if (is_n3n_fabric() && *n3n_gateway_ip()) {
+        snprintf(target, sizeof target, "%s", n3n_gateway_ip());
+        return target;
+    }
 
     /* Координатор назвал адрес хаба — пингуем его, а не вывод из подсети: у арендатора хаб вообще
      * не в его диапазоне. */
@@ -1728,19 +1989,6 @@ static char g_node[128];
 static char g_event_pub[64];
 static unsigned char g_event_k[32];
 static int g_event_ready;
-
-/* Flat JSON number field; `fallback` when absent. Same contract as json_str. */
-static long json_int(const char *json, const char *key, long fallback)
-{
-    char pat[64];
-    const char *p;
-
-    snprintf(pat, sizeof pat, "\"%s\"", key);
-    p = strstr(json, pat);
-    if (!p || !(p = strchr(p + strlen(pat), ':'))) return fallback;
-    while (*++p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') { }
-    return (*p == '-' || (*p >= '0' && *p <= '9')) ? strtol(p, NULL, 10) : fallback;
-}
 
 static int json_true(const char *json, const char *key)
 {
@@ -2501,6 +2749,7 @@ static char **g_argv;
 static void self_restart(void)
 {
     note("restarting");
+    n3n_down();
     fflush(NULL);
     execv("/proc/self/exe", g_argv);
     execvp(g_argv[0], g_argv);
@@ -2603,41 +2852,115 @@ static void night_mode(int on)
  */
 static void apply_directive(const char *json)
 {
-    char ep[256], hubkey[64], ip[64], allowed[80], fresh[64];
-    char cur[256], command[32];
+    char ep[256], hubkey[64], ip[64], allowed[80], fresh[256];
+    char cur[256], command[32], jkind[32];
     int rotated = 0;
 
-    if (json_str(json, "hubEndpoint", ep, sizeof ep) &&
-        (!store_get("cerberus_hub_endpoint", cur, sizeof cur) || strcmp(cur, ep) != 0)) {
-        note("hub endpoint rotated: %s -> %s", cur[0] ? cur : "(none)", ep);
-        store_set("cerberus_hub_endpoint", ep);
-        rotated = 1;
-    }
-    if (json_str(json, "hubPublicKey", hubkey, sizeof hubkey) &&
-        (!store_get("cerberus_hub_pubkey", cur, sizeof cur) || strcmp(cur, hubkey) != 0)) {
-        note("hub public key rotated");
-        store_set("cerberus_hub_pubkey", hubkey);
-        rotated = 1;
-    }
-    if (json_str(json, "overlayIp", ip, sizeof ip) &&
-        (!store_get("cerberus_overlay_ip", cur, sizeof cur) || strcmp(cur, ip) != 0)) {
-        note("overlay address rotated: %s -> %s", cur[0] ? cur : "(none)", ip);
-        store_set("cerberus_overlay_ip", ip);
-        rotated = 1;
-    }
-    if (json_str(json, "allowedIps", allowed, sizeof allowed))
-        store_set("cerberus_allowed_ips", allowed);
-    if (json_str(json, "networkSubnet", fresh, sizeof fresh) && fresh[0] &&
-        (!store_get("cerberus_network_subnet", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
-        note("network subnet rotated: %s -> %s", cur[0] ? cur : "(none)", fresh);
-        store_set("cerberus_network_subnet", fresh);
-        rotated = 1;
-    }
-    if (json_str(json, "hubOverlayIp", fresh, sizeof fresh) && fresh[0] &&
-        (!store_get("cerberus_hub_ip", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
-        note("hub overlay address rotated: %s -> %s", cur[0] ? cur : "(none)", fresh);
-        store_set("cerberus_hub_ip", fresh);
-        rotated = 1;
+    if (json_str(json, "kind", jkind, sizeof jkind) && !strcmp(jkind, "N3n")) {
+        char gen_s[24];
+        long gen;
+
+        if (!is_n3n_fabric()) {
+            note("fabric rotated -> N3n");
+            store_set("cerberus_fabric", "N3n");
+            rotated = 1;
+        }
+        if (json_str(json, "overlayIp", ip, sizeof ip) && ip[0] &&
+            (!store_get("cerberus_overlay_ip", cur, sizeof cur) || strcmp(cur, ip) != 0)) {
+            note("overlay address rotated: %s -> %s", cur[0] ? cur : "(none)", ip);
+            store_set("cerberus_overlay_ip", ip);
+            rotated = 1;
+        }
+        if (json_str(json, "community", fresh, sizeof fresh) && fresh[0] &&
+            (!store_get("cerberus_n3n_community", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
+            note("n3n community rotated");
+            store_set("cerberus_n3n_community", fresh);
+            rotated = 1;
+        }
+        if (json_str(json, "communityKey", fresh, sizeof fresh) && fresh[0] &&
+            (!store_get("cerberus_n3n_key", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
+            note("n3n community key rotated");
+            store_set("cerberus_n3n_key", fresh);
+            rotated = 1;
+        }
+        if (json_str(json, "supernodeEndpoint", fresh, sizeof fresh) && fresh[0] &&
+            (!store_get("cerberus_n3n_supernode", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
+            note("n3n supernode rotated: %s -> %s", cur[0] ? cur : "(none)", fresh);
+            store_set("cerberus_n3n_supernode", fresh);
+            rotated = 1;
+        }
+        if (json_str(json, "gatewayOverlayIp", fresh, sizeof fresh) && fresh[0] &&
+            (!store_get("cerberus_n3n_gateway_ip", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
+            note("n3n gateway address rotated: %s -> %s", cur[0] ? cur : "(none)", fresh);
+            store_set("cerberus_n3n_gateway_ip", fresh);
+            rotated = 1;
+        }
+        if (json_str(json, "username", fresh, sizeof fresh) && fresh[0] &&
+            (!store_get("cerberus_n3n_user", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
+            note("n3n username rotated");
+            store_set("cerberus_n3n_user", fresh);
+            rotated = 1;
+        }
+        if (json_str(json, "password", fresh, sizeof fresh) && fresh[0] &&
+            (!store_get("cerberus_n3n_password", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
+            note("n3n password rotated");
+            store_set("cerberus_n3n_password", fresh);
+            rotated = 1;
+        }
+        if (json_str(json, "cipher", fresh, sizeof fresh) && fresh[0] &&
+            (!store_get("cerberus_n3n_cipher", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
+            note("n3n cipher rotated: %s -> %s", cur[0] ? cur : "(none)", fresh);
+            store_set("cerberus_n3n_cipher", fresh);
+            rotated = 1;
+        }
+        if (json_str(json, "networkSubnet", fresh, sizeof fresh) && fresh[0] &&
+            (!store_get("cerberus_network_subnet", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
+            note("network subnet rotated: %s -> %s", cur[0] ? cur : "(none)", fresh);
+            store_set("cerberus_network_subnet", fresh);
+            rotated = 1;
+        }
+        gen = json_int(json, "keyGeneration", 0);
+        if (gen > 0) {
+            snprintf(gen_s, sizeof gen_s, "%ld", gen);
+            if (!store_get("cerberus_n3n_gen", cur, sizeof cur) || strcmp(cur, gen_s) != 0) {
+                note("n3n key generation rotated: %s -> %s", cur[0] ? cur : "(none)", gen_s);
+                store_set("cerberus_n3n_gen", gen_s);
+                rotated = 1;
+            }
+        }
+    } else {
+        if (json_str(json, "hubEndpoint", ep, sizeof ep) &&
+            (!store_get("cerberus_hub_endpoint", cur, sizeof cur) || strcmp(cur, ep) != 0)) {
+            note("hub endpoint rotated: %s -> %s", cur[0] ? cur : "(none)", ep);
+            store_set("cerberus_hub_endpoint", ep);
+            rotated = 1;
+        }
+        if (json_str(json, "hubPublicKey", hubkey, sizeof hubkey) &&
+            (!store_get("cerberus_hub_pubkey", cur, sizeof cur) || strcmp(cur, hubkey) != 0)) {
+            note("hub public key rotated");
+            store_set("cerberus_hub_pubkey", hubkey);
+            rotated = 1;
+        }
+        if (json_str(json, "overlayIp", ip, sizeof ip) &&
+            (!store_get("cerberus_overlay_ip", cur, sizeof cur) || strcmp(cur, ip) != 0)) {
+            note("overlay address rotated: %s -> %s", cur[0] ? cur : "(none)", ip);
+            store_set("cerberus_overlay_ip", ip);
+            rotated = 1;
+        }
+        if (json_str(json, "allowedIps", allowed, sizeof allowed))
+            store_set("cerberus_allowed_ips", allowed);
+        if (json_str(json, "networkSubnet", fresh, sizeof fresh) && fresh[0] &&
+            (!store_get("cerberus_network_subnet", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
+            note("network subnet rotated: %s -> %s", cur[0] ? cur : "(none)", fresh);
+            store_set("cerberus_network_subnet", fresh);
+            rotated = 1;
+        }
+        if (json_str(json, "hubOverlayIp", fresh, sizeof fresh) && fresh[0] &&
+            (!store_get("cerberus_hub_ip", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
+            note("hub overlay address rotated: %s -> %s", cur[0] ? cur : "(none)", fresh);
+            store_set("cerberus_hub_ip", fresh);
+            rotated = 1;
+        }
     }
 
     if (rotated && link_apply(1) != 0)
@@ -2737,9 +3060,15 @@ static int watch(void)
 
     catch_signals();   /* повторно — безвредно; watch() бывает и точкой входа отладки */
 
-    if (!store_get("cerberus_hub_endpoint", ep, sizeof ep) ||
-        !store_get("cerberus_hub_pubkey", hubkey, sizeof hubkey))
-        return 1;
+    if (is_n3n_fabric()) {
+        if (!store_get("cerberus_n3n_community", ep, sizeof ep) ||
+            !store_get("cerberus_n3n_supernode", hubkey, sizeof hubkey))
+            return 1;
+    } else {
+        if (!store_get("cerberus_hub_endpoint", ep, sizeof ep) ||
+            !store_get("cerberus_hub_pubkey", hubkey, sizeof hubkey))
+            return 1;
+    }
     store_get("cerberus_node_id", node, sizeof node);
     snprintf(beat_url, sizeof beat_url, "%s/nodes/%s/heartbeat", g_cfg.api, node);
     snprintf(g_node, sizeof g_node, "%s", node);
@@ -2753,29 +3082,44 @@ static int watch(void)
     if (g_cfg.heartbeat > 0 && g_cfg.heartbeat < tick) tick = g_cfg.heartbeat;
     if (g_cfg.ping_interval > 0 && g_cfg.ping_interval < tick) tick = g_cfg.ping_interval;
 
-    note("watching %s (handshake every %ds, stale after %ds, heartbeat %ds, ping %s every %ds)",
-         g_cfg.iface, g_cfg.watch_interval, g_cfg.stale_after, g_cfg.heartbeat,
-         g_cfg.ping_interval > 0 ? ping_target() : "off", g_cfg.ping_interval);
+    if (is_n3n_fabric())
+        note("watching n3n %s (check every %ds, heartbeat %ds, ping %s every %ds)",
+             g_cfg.n3n_iface, g_cfg.watch_interval, g_cfg.heartbeat,
+             g_cfg.ping_interval > 0 ? ping_target() : "off", g_cfg.ping_interval);
+    else
+        note("watching %s (handshake every %ds, stale after %ds, heartbeat %ds, ping %s every %ds)",
+             g_cfg.iface, g_cfg.watch_interval, g_cfg.stale_after, g_cfg.heartbeat,
+             g_cfg.ping_interval > 0 ? ping_target() : "off", g_cfg.ping_interval);
 
     while (!g_stop) {
         now = time(NULL);
 
         if (now >= next_check) {
-            long age = handshake_age();
-            if (age >= 0 && age <= g_cfg.stale_after) {
-                misses = 0;
+            if (is_n3n_fabric()) {
+                if (!g_cfg.dry_run && !n3n_alive()) {
+                    misses++;
+                    warn_("%s is not running (miss %d) — restarting n3n tunnel", g_cfg.n3n_bin, misses);
+                    n3n_apply();
+                } else {
+                    misses = 0;
+                }
             } else {
-                misses++;
-                warn_("no handshake for %lds (miss %d) — re-resolving %s", age, misses, ep);
-                /* Re-read: a directive may have rotated the hub since this loop started. */
-                store_get("cerberus_hub_endpoint", ep, sizeof ep);
-                store_get("cerberus_hub_pubkey", hubkey, sizeof hubkey);
-                if (*hub_overlay_ip())
-                    runf("wg set %s peer %s endpoint %s allowed-ips %s,%s/32 persistent-keepalive 25",
-                         g_cfg.iface, hubkey, ep, node_subnet(), hub_overlay_ip());
-                else
-                    runf("wg set %s peer %s endpoint %s allowed-ips %s persistent-keepalive 25",
-                         g_cfg.iface, hubkey, ep, node_subnet());
+                long age = handshake_age();
+                if (age >= 0 && age <= g_cfg.stale_after) {
+                    misses = 0;
+                } else {
+                    misses++;
+                    warn_("no handshake for %lds (miss %d) — re-resolving %s", age, misses, ep);
+                    /* Re-read: a directive may have rotated the hub since this loop started. */
+                    store_get("cerberus_hub_endpoint", ep, sizeof ep);
+                    store_get("cerberus_hub_pubkey", hubkey, sizeof hubkey);
+                    if (*hub_overlay_ip())
+                        runf("wg set %s peer %s endpoint %s allowed-ips %s,%s/32 persistent-keepalive 25",
+                             g_cfg.iface, hubkey, ep, node_subnet(), hub_overlay_ip());
+                    else
+                        runf("wg set %s peer %s endpoint %s allowed-ips %s persistent-keepalive 25",
+                             g_cfg.iface, hubkey, ep, node_subnet());
+                }
             }
             next_check = now + g_cfg.watch_interval;
         }
@@ -2842,6 +3186,7 @@ static int watch(void)
     if (g_snd.active)
         sound_ep_end(time(NULL));
     sound_close();
+    n3n_down();
     note("stopping");
     return 0;
 }
@@ -2910,16 +3255,27 @@ static int cmd_status(void)
             printf("fingerprint    - (known after the next start)\n");
         }
     }
+    printf("fabric         %s\n", is_n3n_fabric() ? "N3n" : "Wireguard");
     printf("overlay ip     %s\n", store_get("cerberus_overlay_ip", v, sizeof v) ? v : "-");
-    printf("hub endpoint   %s\n", store_get("cerberus_hub_endpoint", v, sizeof v) ? v : "-");
-    printf("hub public key %s\n", store_get("cerberus_hub_pubkey", v, sizeof v) ? v : "-");
-    printf("network subnet %s%s\n", node_subnet(),
-           store_get("cerberus_network_subnet", v, sizeof v) ? "" : " (from CERBERUS_SUBNET)");
-    printf("hub overlay ip %s\n", *hub_overlay_ip() ? hub_overlay_ip() : "- (inside its own subnet)");
-    printf("claim code     %s\n", store_get("cerberus_claim_code", v, sizeof v) ? v : "-");
-    age = handshake_age();
-    if (age < 0) printf("handshake      never\n");
-    else printf("handshake      %lds ago\n", age);
+    if (is_n3n_fabric()) {
+        printf("supernode      %s\n", store_get("cerberus_n3n_supernode", v, sizeof v) ? v : "-");
+        printf("community      %s\n", store_get("cerberus_n3n_community", v, sizeof v) ? v : "-");
+        printf("gateway ip     %s\n", *n3n_gateway_ip() ? n3n_gateway_ip() : "-");
+        printf("key generation %s\n", store_get("cerberus_n3n_gen", v, sizeof v) ? v : "-");
+        printf("network subnet %s%s\n", node_subnet(),
+               store_get("cerberus_network_subnet", v, sizeof v) ? "" : " (from CERBERUS_SUBNET)");
+        printf("claim code     %s\n", store_get("cerberus_claim_code", v, sizeof v) ? v : "-");
+    } else {
+        printf("hub endpoint   %s\n", store_get("cerberus_hub_endpoint", v, sizeof v) ? v : "-");
+        printf("hub public key %s\n", store_get("cerberus_hub_pubkey", v, sizeof v) ? v : "-");
+        printf("network subnet %s%s\n", node_subnet(),
+               store_get("cerberus_network_subnet", v, sizeof v) ? "" : " (from CERBERUS_SUBNET)");
+        printf("hub overlay ip %s\n", *hub_overlay_ip() ? hub_overlay_ip() : "- (inside its own subnet)");
+        printf("claim code     %s\n", store_get("cerberus_claim_code", v, sizeof v) ? v : "-");
+        age = handshake_age();
+        if (age < 0) printf("handshake      never\n");
+        else printf("handshake      %lds ago\n", age);
+    }
     if (g_cfg.ping_interval > 0) {
         int probe = ping_ok();
         printf("tunnel ping    %s (%s)\n",
@@ -2991,6 +3347,11 @@ static const char g_init_tail[] =
     "export CERBERUS_SOUND_MIN_DB=\"$(uenv sound_min_db)\"\n"
     "export CERBERUS_SOUND_HOLD=\"$(uenv sound_hold)\"\n"
     "export CERBERUS_ARCHIVE_PORT=\"$(uenv archive_port)\"\n"
+    "export CERBERUS_N3N_BIN=\"$(uenv n3n_bin)\"\n"
+    "export CERBERUS_N3N_CONF=\"$(uenv n3n_conf)\"\n"
+    "export CERBERUS_N3N_FEDERATION_PUBKEY=\"$(uenv n3n_federation_pubkey)\"\n"
+    "CERBERUS_N3N_IFACE=$(uenv n3n_iface)\n"
+    "export CERBERUS_N3N_IFACE=${CERBERUS_N3N_IFACE:-n3n0}\n"
     "CERBERUS_IFACE=$(uenv iface)\n"
     "export CERBERUS_IFACE=${CERBERUS_IFACE:-wg0}\n"
     "\n"
@@ -3006,6 +3367,7 @@ static const char g_init_tail[] =
     "\t\t# The agent may never have got as far as the interface; for init, stopping a service that\n"
     "\t\t# is not up is still a success.\n"
     "\t\tip link del dev \"$CERBERUS_IFACE\" 2>/dev/null || true\n"
+    "\t\tip link del dev \"$CERBERUS_N3N_IFACE\" 2>/dev/null || true\n"
     "\t\t;;\n"
     "\trestart|reload)\n"
     "\t\t\"$0\" stop\n"
@@ -3124,11 +3486,13 @@ static int cmd_clean(void)
 {
     /* Both spellings of each: whatever an older install left under streq_* goes too. */
     static const char *suffixes[] = {
-        "node_id", "overlay_ip", "hub_endpoint", "hub_pubkey", "allowed_ips", "network_subnet",
-        "hub_ip", "claim_code", "device_key", "device_pubkey", "api", "enrollment_token", "hostname", "kind", "iface",
-        "subnet", "ca", "heartbeat", "ping_target", "ping_interval", "ping_timeout", "ping_fails",
-        "events", "snapshot_url", "sound", "audio_url", "audio_rate", "sound_margin",
-        "sound_min_db", "sound_hold", "archive_port",
+        "node_id", "fabric", "overlay_ip", "hub_endpoint", "hub_pubkey", "allowed_ips", "network_subnet",
+        "hub_ip", "n3n_community", "n3n_key", "n3n_supernode", "n3n_gateway_ip", "n3n_user",
+        "n3n_password", "n3n_cipher", "n3n_gen", "n3n_bin", "n3n_iface", "n3n_conf",
+        "n3n_federation_pubkey", "claim_code", "device_key", "device_pubkey", "api", "enrollment_token",
+        "hostname", "kind", "iface", "subnet", "ca", "heartbeat", "ping_target", "ping_interval",
+        "ping_timeout", "ping_fails", "events", "snapshot_url", "sound", "audio_url", "audio_rate",
+        "sound_margin", "sound_min_db", "sound_hold", "archive_port",
         NULL
     };
     char self[1024], word[4200];
@@ -3139,7 +3503,9 @@ static int cmd_clean(void)
     /* Где мы лежим на самом деле: на камере это /usr/sbin/cerberus, на стенде — что угодно. */
     known = self_path(self, sizeof self) >= 0;
 
+    n3n_down();
     runf("ip link del dev %s", g_cfg.iface);
+    runf("ip link del dev %s", g_cfg.n3n_iface);
     motion_hook_remove();
     if (unlink(INIT_SCRIPT) != 0 && errno != ENOENT)
         warn_("cannot remove %s: %s", INIT_SCRIPT, strerror(errno));
@@ -3220,6 +3586,10 @@ static void usage(void)
         "  CERBERUS_SOUND_QUIET        seconds below threshold that end an episode  [10]\n"
         "  CERBERUS_SOUND_MAX          a sound episode is cut after this many seconds  [600]\n"
         "  CERBERUS_ARCHIVE_PORT       SD-card archive HTTP port to advertise at enroll; 0 omits  [0]\n"
+        "  CERBERUS_N3N_BIN            external n3n-edge binary for n3n networks  [n3n-edge]\n"
+        "  CERBERUS_N3N_IFACE          n3n TAP interface  [n3n0]\n"
+        "  CERBERUS_N3N_CONF           temporary 0600 n3n-edge config path  [/var/run/cerberus-n3n.conf]\n"
+        "  CERBERUS_N3N_FEDERATION_PUBKEY  optional n3n federation public key\n"
         "  CERBERUS_PIDFILE            where the hook finds the agent  [/var/run/cerberus.pid]\n"
         "  CERBERUS_SEED               randomness kept between starts  [/etc/cerberus/seed]\n"
         "  CERBERUS_RANDOM_DEV         the kernel's random device  [/dev/urandom]\n"

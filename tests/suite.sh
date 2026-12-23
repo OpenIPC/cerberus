@@ -755,6 +755,48 @@ check "and the script runs that binary" \
 	"$(env PATH="$T/fw:$PATH" FAKE_UBOOT=$T/empty.env CERBERUS_STORE=file:$T/nothing.env sh $T/initd/S99odd status 2>/dev/null | sed -n 's/^node  *//p')" \
 	"(not enrolled)"
 
+# ------------------------------------------------------------------ n3n fabric
+section "n3n fabric"
+ctl fabric '{"fabric":"N3n","tokenMaxUses":20,"join":{"overlayIp":"10.81.5.7","community":"c_test_comm","communityKey":"k_secret_key","supernodeEndpoint":"sn1.example:7654","networkSubnet":"10.81.5.0/24","gatewayOverlayIp":"10.81.5.1","username":"n_cam1","password":"p_secret","cipher":"ChaCha20","keyGeneration":1}}'
+CERBERUS_STORE=file:$T/n3n.env CERBERUS_ENROLLMENT_TOKEN=$TOK $A enroll >n3n-enroll.log 2>&1
+check "n3n enroll persists fabric=N3n" "$(sv cerberus_fabric n3n.env)" "N3n"
+check "n3n enroll persists community" "$(sv cerberus_n3n_community n3n.env)" "c_test_comm"
+check "n3n enroll persists supernode" "$(sv cerberus_n3n_supernode n3n.env)" "sn1.example:7654"
+check "n3n enroll persists gateway ip" "$(sv cerberus_n3n_gateway_ip n3n.env)" "10.81.5.1"
+check "n3n enroll persists keyGeneration" "$(sv cerberus_n3n_gen n3n.env)" "1"
+check "n3n status prints fabric" "$(CERBERUS_STORE=file:$T/n3n.env CERBERUS_PING_INTERVAL=0 $A status 2>/dev/null | sed -n 's/^fabric  *//p')" "N3n"
+check "n3n status prints supernode" "$(CERBERUS_STORE=file:$T/n3n.env CERBERUS_PING_INTERVAL=0 $A status 2>/dev/null | sed -n 's/^supernode  *//p')" "sn1.example:7654"
+
+CERBERUS_STORE=file:$T/n3n.env CERBERUS_DRY_RUN=1 $A up >n3n-up.log 2>&1
+check "n3n up dry-run invokes n3n-edge" "$(yes_if grep -q 'n3n-edge -c ' n3n-up.log)" "yes"
+check "n3n up adds /32 gateway route" "$(yes_if grep -q 'ip route replace 10.81.5.1/32 dev n3n0' n3n-up.log)" "yes"
+check "n3n up adds tenant subnet via gateway" "$(yes_if grep -q 'ip route replace 10.81.5.0/24 via 10.81.5.1 dev n3n0' n3n-up.log)" "yes"
+
+cat >$T/bin/fake-n3n-edge <<'EOF'
+#!/bin/sh
+CONF=""
+while [ $# -gt 0 ]; do
+	if [ "$1" = "-c" ]; then CONF=$2; shift 2; else shift; fi
+done
+[ -n "$CONF" ] && cp "$CONF" /t/n3n-captured.conf && stat -c '%a' "$CONF" > /t/n3n-captured.mode
+trap 'exit 0' TERM INT
+sleep 30 &
+wait $!
+EOF
+chmod +x $T/bin/fake-n3n-edge
+
+ctl join '{"keyGeneration":2,"supernodeEndpoint":"sn2.example:7654"}'
+CERBERUS_STORE=file:$T/n3n.env CERBERUS_DRY_RUN=0 CERBERUS_N3N_BIN=$T/bin/fake-n3n-edge \
+	CERBERUS_N3N_CONF=$T/n3n-live.conf CERBERUS_N3N_FEDERATION_PUBKEY=fed_pub_123 \
+	CERBERUS_HEARTBEAT=5 CERBERUS_PING_INTERVAL=0 CERBERUS_EVENTS=0 \
+	timeout 8 $A run >n3n-run.log 2>&1
+check "n3n spawns external n3n-edge with 0600 conf" "$(cat $T/n3n-captured.mode 2>/dev/null)" "600"
+check "n3n conf carries community and cipher" "$(yes_if grep -q '^name=c_test_comm$' $T/n3n-captured.conf)$(yes_if grep -q '^cipher=ChaCha20$' $T/n3n-captured.conf)" "yesyes"
+check "n3n conf carries federation pubkey" "$(yes_if grep -q '^pubkey=fed_pub_123$' $T/n3n-captured.conf)" "yes"
+check "n3n directive rotates supernode" "$(sv cerberus_n3n_supernode n3n.env)" "sn2.example:7654"
+check "n3n directive rotates keyGeneration" "$(sv cerberus_n3n_gen n3n.env)" "2"
+check "n3n teardown removes conf file" "$(yes_if test -e $T/n3n-live.conf)" "no"
+
 echo
 echo "$PASS passed, $FAIL failed, $SKIP skipped"
 [ "$FAIL" -eq 0 ]
