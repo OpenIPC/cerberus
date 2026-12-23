@@ -822,7 +822,7 @@ ctl join '{"keyGeneration":2,"serverEndpoint":"camex2.example:5800","transport":
 CERBERUS_STORE=file:$T/camex.env CERBERUS_DRY_RUN=0 CERBERUS_CAMEX_BIN=$T/bin/fake-camex \
 	CERBERUS_HEARTBEAT=5 CERBERUS_PING_INTERVAL=0 CERBERUS_EVENTS=0 \
 	timeout 8 $A run >camex-run.log 2>&1
-check "camex spawns external client binary" "$(yes_if grep -qx 'camex1.example' $T/camex-args.txt)$(yes_if grep -qx 'pub_camex_1' $T/camex-args.txt)" "yesyes"
+check "camex spawns external client binary" "$(yes_if grep -qx 'camex2.example' $T/camex-args.txt)$(yes_if grep -qx 'pub_camex_1' $T/camex-args.txt)" "yesyes"
 check "camex directive rotates endpoint" "$(sv cerberus_camex_endpoint camex.env)" "camex2.example:5800"
 check "camex directive rotates keyGeneration" "$(sv cerberus_camex_gen camex.env)" "2"
 
