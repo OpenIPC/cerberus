@@ -4,6 +4,13 @@ The version lives in `CERBERUS_VERSION` in `src/cerberus.c` (`MAJOR.MINOR.PATCH`
 published only as the [`latest`](https://github.com/OpenIPC/cerberus/releases/latest) release
 (see the README); this file is the change history, newest first.
 
+## 0.3.7 — 2026-12-24
+
+- Build fix: avoid `-Werror=format-truncation` on aarch64/arm cross-compilers in `apply_directive`
+  and `split_host_port`.
+- Installer (`install.sh`): auto-install `camex-<arch>-client` into `/usr/sbin/camex` when
+  `--camex` is passed or kernel WireGuard is unavailable.
+
 ## 0.3.6 — 2026-12-23
 
 - Camex fabric support (`OpenIPC/camex`, MIT): when enrolled into a `Camex` network, `cerberus`

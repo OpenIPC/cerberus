@@ -71,7 +71,7 @@
 
 /* The version of every build, release builds included (#32); `make VERSION=...` overrides it for a test build. */
 #ifndef CERBERUS_VERSION
-#define CERBERUS_VERSION "0.3.6"
+#define CERBERUS_VERSION "0.3.7"
 #endif
 
 /* Where the errors are decoded. Printed after every fatal one: the reader is on a camera
