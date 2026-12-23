@@ -6,6 +6,11 @@ published only as the [`latest`](https://github.com/OpenIPC/cerberus/releases/la
 
 ## 0.3.6 — 2026-12-23
 
+- Camex fabric support (`OpenIPC/camex`, MIT): when enrolled into a `Camex` network, `cerberus`
+  persists the Camex join material (`serverEndpoint`, `serverPublicKey`, `clientId`, `psk`,
+  `gatewayOverlayIp`, `transport`, `keyGeneration`), spawns `camex --mode client --auto`
+  (`CERBERUS_CAMEX_BIN`, supporting UDP or TCP and auto-detecting `/dev/net/tun` or `/dev/camex`),
+  supervises the child process, handles directive rotation, and pings `gatewayOverlayIp` in-tunnel.
 - n3n fabric support: when enrolled into an `N3n` network, `cerberus` persists the n3n join
   material (`community`, `communityKey`, `supernodeEndpoint`, `gatewayOverlayIp`, `username`,
   `password`, `cipher`, `keyGeneration`), writes a `0600` INI config (`CERBERUS_N3N_CONF`, default

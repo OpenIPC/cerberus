@@ -797,6 +797,35 @@ check "n3n directive rotates supernode" "$(sv cerberus_n3n_supernode n3n.env)" "
 check "n3n directive rotates keyGeneration" "$(sv cerberus_n3n_gen n3n.env)" "2"
 check "n3n teardown removes conf file" "$(yes_if test -e $T/n3n-live.conf)" "no"
 
+# ------------------------------------------------------------------ camex fabric
+section "camex fabric"
+ctl fabric '{"fabric":"Camex","tokenMaxUses":30,"join":{"overlayIp":"10.81.6.9","serverEndpoint":"camex1.example:5800","serverPublicKey":"pub_camex_1","clientId":"node_camex_1","psk":"base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","networkSubnet":"10.81.6.0/24","gatewayOverlayIp":"10.200.0.1","transport":"tcp","keyGeneration":1}}'
+CERBERUS_STORE=file:$T/camex.env CERBERUS_ENROLLMENT_TOKEN=$TOK $A enroll >camex-enroll.log 2>&1
+check "camex enroll persists fabric=Camex" "$(sv cerberus_fabric camex.env)" "Camex"
+check "camex enroll persists endpoint" "$(sv cerberus_camex_endpoint camex.env)" "camex1.example:5800"
+check "camex enroll persists transport" "$(sv cerberus_camex_transport camex.env)" "tcp"
+check "camex status prints fabric" "$(CERBERUS_STORE=file:$T/camex.env CERBERUS_PING_INTERVAL=0 $A status 2>/dev/null | sed -n 's/^fabric  *//p')" "Camex"
+
+CERBERUS_STORE=file:$T/camex.env CERBERUS_DRY_RUN=1 $A up >camex-up.log 2>&1
+check "camex up dry-run invokes camex client" "$(yes_if grep -q 'camex --mode client --auto --name node_camex_1 --server-host camex1.example --port 5800 --transport tcp' camex-up.log)" "yes"
+
+cat >$T/bin/fake-camex <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" > /t/camex-args.txt
+trap 'exit 0' TERM INT
+sleep 30 &
+wait $!
+EOF
+chmod +x $T/bin/fake-camex
+
+ctl join '{"keyGeneration":2,"serverEndpoint":"camex2.example:5800","transport":"udp"}'
+CERBERUS_STORE=file:$T/camex.env CERBERUS_DRY_RUN=0 CERBERUS_CAMEX_BIN=$T/bin/fake-camex \
+	CERBERUS_HEARTBEAT=5 CERBERUS_PING_INTERVAL=0 CERBERUS_EVENTS=0 \
+	timeout 8 $A run >camex-run.log 2>&1
+check "camex spawns external client binary" "$(yes_if grep -qx 'camex1.example' $T/camex-args.txt)$(yes_if grep -qx 'pub_camex_1' $T/camex-args.txt)" "yesyes"
+check "camex directive rotates endpoint" "$(sv cerberus_camex_endpoint camex.env)" "camex2.example:5800"
+check "camex directive rotates keyGeneration" "$(sv cerberus_camex_gen camex.env)" "2"
+
 echo
 echo "$PASS passed, $FAIL failed, $SKIP skipped"
 [ "$FAIL" -eq 0 ]

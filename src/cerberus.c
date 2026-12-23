@@ -171,6 +171,9 @@ struct cfg {
     const char *n3n_iface;      /* n3n TAP interface name */
     const char *n3n_conf;       /* temporary 0600 INI config path for n3n-edge */
     const char *n3n_fed_pubkey; /* optional n3n federation public key */
+    const char *camex_bin;      /* external camex client binary (OpenIPC/camex, MIT) */
+    const char *camex_transport;/* optional transport override: udp | tcp */
+    const char *camex_tun_dev;  /* optional TUN device override (/dev/net/tun or /dev/camex) */
 };
 
 static struct cfg g_cfg;
@@ -262,6 +265,9 @@ static void cfg_load(void)
     g_cfg.n3n_iface = cfg_env("N3N_IFACE", "n3n0");
     g_cfg.n3n_conf = cfg_env("N3N_CONF", "/var/run/cerberus-n3n.conf");
     g_cfg.n3n_fed_pubkey = cfg_env("N3N_FEDERATION_PUBKEY", "");
+    g_cfg.camex_bin = cfg_env("CAMEX_BIN", "camex");
+    g_cfg.camex_transport = cfg_env("CAMEX_TRANSPORT", "");
+    g_cfg.camex_tun_dev = cfg_env("CAMEX_TUN_DEV", "");
     if (g_cfg.audio_rate < 4000) g_cfg.audio_rate = 4000;
     if (g_cfg.audio_rate > 48000) g_cfg.audio_rate = 48000;
     if (g_cfg.sound_margin < 3) g_cfg.sound_margin = 3;
@@ -911,7 +917,8 @@ static void store_forget_enrollment(void)
     static const char *suffixes[] = {
         "node_id", "fabric", "overlay_ip", "hub_endpoint", "hub_pubkey", "allowed_ips", "network_subnet",
         "hub_ip", "n3n_community", "n3n_key", "n3n_supernode", "n3n_gateway_ip", "n3n_user",
-        "n3n_password", "n3n_cipher", "n3n_gen", NULL
+        "n3n_password", "n3n_cipher", "n3n_gen", "camex_endpoint", "camex_pubkey", "camex_client_id",
+        "camex_psk", "camex_gateway_ip", "camex_transport", "camex_gen", NULL
     };
     int i;
 
@@ -1508,6 +1515,43 @@ static int enroll(void)
         char jkind[32], fab[32];
         int is_n3n = (json_str(resp, "fabric", fab, sizeof fab) && !strcmp(fab, "N3n"))
             || (json_str(resp, "kind", jkind, sizeof jkind) && !strcmp(jkind, "N3n"));
+        int is_camex = (json_str(resp, "fabric", fab, sizeof fab) && !strcmp(fab, "Camex"))
+            || (json_str(resp, "kind", jkind, sizeof jkind) && !strcmp(jkind, "Camex"));
+
+        if (is_camex) {
+            char cep[256], cpk[128], cid[128], cpsk[128], gwip[64], tr[16], gen_s[24];
+            long gen;
+
+            if (!json_str(resp, "serverEndpoint", cep, sizeof cep) ||
+                !json_str(resp, "serverPublicKey", cpk, sizeof cpk) ||
+                !json_str(resp, "clientId", cid, sizeof cid) ||
+                !json_str(resp, "psk", cpsk, sizeof cpsk)) {
+                warn_("enroll response missing camex join material: %s", resp);
+                return 1;
+            }
+            if (!json_str(resp, "gatewayOverlayIp", gwip, sizeof gwip)) gwip[0] = 0;
+            if (!json_str(resp, "transport", tr, sizeof tr) || !tr[0])
+                snprintf(tr, sizeof tr, "udp");
+            gen = json_int(resp, "keyGeneration", 1);
+            snprintf(gen_s, sizeof gen_s, "%ld", gen);
+
+            store_set("cerberus_node_id", node);
+            store_set("cerberus_fabric", "Camex");
+            store_set("cerberus_overlay_ip", ip);
+            store_set("cerberus_camex_endpoint", cep);
+            store_set("cerberus_camex_pubkey", cpk);
+            store_set("cerberus_camex_client_id", cid);
+            store_set("cerberus_camex_psk", cpsk);
+            if (gwip[0]) store_set("cerberus_camex_gateway_ip", gwip);
+            store_set("cerberus_camex_transport", tr);
+            store_set("cerberus_camex_gen", gen_s);
+            if (subnet[0]) store_set("cerberus_network_subnet", subnet);
+
+            note("enrolled as %s (camex/%s), overlay %s/%s via %s", node, tr, ip, subnet[0] ? subnet : "?", cep);
+            note("claim code: %.4s-%.4s-%.4s — enter it in the panel to bind this camera to an account",
+                 code, code + 4, code + 8);
+            return 0;
+        }
 
         if (is_n3n) {
             char comm[64], ckey[128], sn[256], gwip[64], user[64], pass[128], cipher[32], gen_s[24];
@@ -1792,12 +1836,150 @@ static int n3n_apply(void)
     return 0;
 }
 
+static int is_camex_fabric(void)
+{
+    char fab[32];
+    return store_get("cerberus_fabric", fab, sizeof fab) && !strcmp(fab, "Camex");
+}
+
+static const char *camex_gateway_ip(void)
+{
+    static char gwip[64];
+    if (store_get("cerberus_camex_gateway_ip", gwip, sizeof gwip) && gwip[0])
+        return gwip;
+    return "10.200.0.1";
+}
+
+/* Camex (OpenIPC/camex, MIT): external client daemon with auto-config over UDP or TCP. */
+static pid_t g_camex_pid;
+
+static int camex_alive(void)
+{
+    int st = 0;
+    pid_t r;
+
+    if (g_camex_pid <= 0) return 0;
+    r = waitpid(g_camex_pid, &st, WNOHANG);
+    if (r == 0) return 1;
+    g_camex_pid = 0;
+    return 0;
+}
+
+static void camex_down(void)
+{
+    int i, st = 0;
+
+    if (g_camex_pid > 0) {
+        kill(g_camex_pid, SIGTERM);
+        for (i = 0; i < 30; i++) {
+            if (waitpid(g_camex_pid, &st, WNOHANG) != 0) {
+                g_camex_pid = 0;
+                break;
+            }
+            sleep_ms(100);
+        }
+        if (g_camex_pid > 0) {
+            kill(g_camex_pid, SIGKILL);
+            waitpid(g_camex_pid, &st, 0);
+            g_camex_pid = 0;
+        }
+    }
+}
+
+static void split_host_port(const char *ep, char *host, size_t host_sz, char *port, size_t port_sz)
+{
+    const char *colon = strrchr(ep, ':');
+    size_t hlen;
+
+    if (!colon || colon == ep || !colon[1]) {
+        snprintf(host, host_sz, "%s", ep);
+        snprintf(port, port_sz, "5800");
+        return;
+    }
+    hlen = (size_t)(colon - ep);
+    if (hlen >= host_sz) hlen = host_sz - 1;
+    memcpy(host, ep, hlen);
+    host[hlen] = 0;
+    snprintf(port, port_sz, "%s", colon + 1);
+}
+
+static int camex_apply(void)
+{
+    char ip[64], cep[256], cpk[128], cid[128], cpsk[128], tr[16];
+    char host[256], port[16];
+    const char *transport;
+    pid_t pid;
+
+    if (!store_get("cerberus_overlay_ip", ip, sizeof ip) ||
+        !store_get("cerberus_camex_endpoint", cep, sizeof cep) ||
+        !store_get("cerberus_camex_pubkey", cpk, sizeof cpk) ||
+        !store_get("cerberus_camex_client_id", cid, sizeof cid) ||
+        !store_get("cerberus_camex_psk", cpsk, sizeof cpsk)) {
+        warn_("no stored camex join material — run `cerberus enroll` first");
+        return 1;
+    }
+    if (!store_get("cerberus_camex_transport", tr, sizeof tr) || !tr[0])
+        snprintf(tr, sizeof tr, "udp");
+    transport = *g_cfg.camex_transport ? g_cfg.camex_transport : tr;
+
+    split_host_port(cep, host, sizeof host, port, sizeof port);
+    camex_down();
+
+    if (g_cfg.dry_run) {
+        fprintf(stderr, "cerberus: [dry-run] %s --mode client --auto --name %s --server-host %s --port %s --transport %s\n",
+                g_cfg.camex_bin, cid, host, port, transport);
+    } else {
+        pid = fork();
+        if (pid < 0) {
+            warn_("fork for %s failed: %s", g_cfg.camex_bin, strerror(errno));
+            return 1;
+        }
+        if (pid == 0) {
+            char *argv[24];
+            int k = 0;
+            int nullfd = open("/dev/null", O_RDONLY);
+            if (nullfd >= 0) {
+                dup2(nullfd, STDIN_FILENO);
+                if (nullfd > STDERR_FILENO) close(nullfd);
+            }
+            argv[k++] = (char *)g_cfg.camex_bin;
+            argv[k++] = "--mode"; argv[k++] = "client";
+            argv[k++] = "--auto";
+            argv[k++] = "--name"; argv[k++] = cid;
+            argv[k++] = "--server-host"; argv[k++] = host;
+            argv[k++] = "--port"; argv[k++] = port;
+            argv[k++] = "--server-pubkey"; argv[k++] = cpk;
+            argv[k++] = "--psk"; argv[k++] = cpsk;
+            argv[k++] = "--transport"; argv[k++] = (char *)transport;
+            if (*g_cfg.camex_tun_dev) {
+                argv[k++] = "--tun-dev";
+                argv[k++] = (char *)g_cfg.camex_tun_dev;
+            }
+            argv[k] = NULL;
+            execvp(g_cfg.camex_bin, argv);
+            fprintf(stderr, "cerberus: exec %s failed: %s\n", g_cfg.camex_bin, strerror(errno));
+            _exit(127);
+        }
+        g_camex_pid = pid;
+        sleep_ms(500);
+        if (!camex_alive()) {
+            warn_("%s exited immediately — check binary, /dev/net/tun or /dev/camex, and credentials", g_cfg.camex_bin);
+            return 1;
+        }
+    }
+
+    note("overlay up (camex/%s): %s via %s", transport, ip, cep);
+    return 0;
+}
+
 static int link_apply(int flush)
 {
     char ip[64], ep[256], hubkey[64], keypath[256];
     const char *subnet, *hubip;
     int rc;
 
+    if (is_camex_fabric())
+        return camex_apply();
     if (is_n3n_fabric())
         return n3n_apply();
 
@@ -1856,6 +2038,11 @@ static int link_up(void)
  */
 static int link_reset(void)
 {
+    if (is_camex_fabric()) {
+        warn_("rebuilding camex tunnel from scratch");
+        camex_down();
+        return camex_apply();
+    }
     if (is_n3n_fabric()) {
         warn_("rebuilding n3n tunnel %s from scratch", g_cfg.n3n_iface);
         n3n_down();
@@ -1901,6 +2088,10 @@ static const char *ping_target(void)
 
     if (*g_cfg.ping_target) return g_cfg.ping_target;
 
+    if (is_camex_fabric() && *camex_gateway_ip()) {
+        snprintf(target, sizeof target, "%s", camex_gateway_ip());
+        return target;
+    }
     if (is_n3n_fabric() && *n3n_gateway_ip()) {
         snprintf(target, sizeof target, "%s", n3n_gateway_ip());
         return target;
@@ -2749,6 +2940,7 @@ static char **g_argv;
 static void self_restart(void)
 {
     note("restarting");
+    camex_down();
     n3n_down();
     fflush(NULL);
     execv("/proc/self/exe", g_argv);
@@ -2856,7 +3048,73 @@ static void apply_directive(const char *json)
     char cur[256], command[32], jkind[32];
     int rotated = 0;
 
-    if (json_str(json, "kind", jkind, sizeof jkind) && !strcmp(jkind, "N3n")) {
+    if (json_str(json, "kind", jkind, sizeof jkind) && !strcmp(jkind, "Camex")) {
+        char gen_s[24];
+        long gen;
+
+        if (!is_camex_fabric()) {
+            note("fabric rotated -> Camex");
+            store_set("cerberus_fabric", "Camex");
+            rotated = 1;
+        }
+        if (json_str(json, "overlayIp", ip, sizeof ip) && ip[0] &&
+            (!store_get("cerberus_overlay_ip", cur, sizeof cur) || strcmp(cur, ip) != 0)) {
+            note("overlay address rotated: %s -> %s", cur[0] ? cur : "(none)", ip);
+            store_set("cerberus_overlay_ip", ip);
+            rotated = 1;
+        }
+        if (json_str(json, "serverEndpoint", fresh, sizeof fresh) && fresh[0] &&
+            (!store_get("cerberus_camex_endpoint", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
+            note("camex server endpoint rotated: %s -> %s", cur[0] ? cur : "(none)", fresh);
+            store_set("cerberus_camex_endpoint", fresh);
+            rotated = 1;
+        }
+        if (json_str(json, "serverPublicKey", fresh, sizeof fresh) && fresh[0] &&
+            (!store_get("cerberus_camex_pubkey", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
+            note("camex server public key rotated");
+            store_set("cerberus_camex_pubkey", fresh);
+            rotated = 1;
+        }
+        if (json_str(json, "clientId", fresh, sizeof fresh) && fresh[0] &&
+            (!store_get("cerberus_camex_client_id", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
+            note("camex client id rotated");
+            store_set("cerberus_camex_client_id", fresh);
+            rotated = 1;
+        }
+        if (json_str(json, "psk", fresh, sizeof fresh) && fresh[0] &&
+            (!store_get("cerberus_camex_psk", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
+            note("camex psk rotated");
+            store_set("cerberus_camex_psk", fresh);
+            rotated = 1;
+        }
+        if (json_str(json, "gatewayOverlayIp", fresh, sizeof fresh) && fresh[0] &&
+            (!store_get("cerberus_camex_gateway_ip", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
+            note("camex gateway address rotated: %s -> %s", cur[0] ? cur : "(none)", fresh);
+            store_set("cerberus_camex_gateway_ip", fresh);
+            rotated = 1;
+        }
+        if (json_str(json, "transport", fresh, sizeof fresh) && fresh[0] &&
+            (!store_get("cerberus_camex_transport", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
+            note("camex transport rotated: %s -> %s", cur[0] ? cur : "(none)", fresh);
+            store_set("cerberus_camex_transport", fresh);
+            rotated = 1;
+        }
+        if (json_str(json, "networkSubnet", fresh, sizeof fresh) && fresh[0] &&
+            (!store_get("cerberus_network_subnet", cur, sizeof cur) || strcmp(cur, fresh) != 0)) {
+            note("network subnet rotated: %s -> %s", cur[0] ? cur : "(none)", fresh);
+            store_set("cerberus_network_subnet", fresh);
+            rotated = 1;
+        }
+        gen = json_int(json, "keyGeneration", 0);
+        if (gen > 0) {
+            snprintf(gen_s, sizeof gen_s, "%ld", gen);
+            if (!store_get("cerberus_camex_gen", cur, sizeof cur) || strcmp(cur, gen_s) != 0) {
+                note("camex key generation rotated: %s -> %s", cur[0] ? cur : "(none)", gen_s);
+                store_set("cerberus_camex_gen", gen_s);
+                rotated = 1;
+            }
+        }
+    } else if (json_str(json, "kind", jkind, sizeof jkind) && !strcmp(jkind, "N3n")) {
         char gen_s[24];
         long gen;
 
@@ -3060,7 +3318,11 @@ static int watch(void)
 
     catch_signals();   /* повторно — безвредно; watch() бывает и точкой входа отладки */
 
-    if (is_n3n_fabric()) {
+    if (is_camex_fabric()) {
+        if (!store_get("cerberus_camex_endpoint", ep, sizeof ep) ||
+            !store_get("cerberus_camex_pubkey", hubkey, sizeof hubkey))
+            return 1;
+    } else if (is_n3n_fabric()) {
         if (!store_get("cerberus_n3n_community", ep, sizeof ep) ||
             !store_get("cerberus_n3n_supernode", hubkey, sizeof hubkey))
             return 1;
@@ -3082,7 +3344,11 @@ static int watch(void)
     if (g_cfg.heartbeat > 0 && g_cfg.heartbeat < tick) tick = g_cfg.heartbeat;
     if (g_cfg.ping_interval > 0 && g_cfg.ping_interval < tick) tick = g_cfg.ping_interval;
 
-    if (is_n3n_fabric())
+    if (is_camex_fabric())
+        note("watching camex (check every %ds, heartbeat %ds, ping %s every %ds)",
+             g_cfg.watch_interval, g_cfg.heartbeat,
+             g_cfg.ping_interval > 0 ? ping_target() : "off", g_cfg.ping_interval);
+    else if (is_n3n_fabric())
         note("watching n3n %s (check every %ds, heartbeat %ds, ping %s every %ds)",
              g_cfg.n3n_iface, g_cfg.watch_interval, g_cfg.heartbeat,
              g_cfg.ping_interval > 0 ? ping_target() : "off", g_cfg.ping_interval);
@@ -3095,7 +3361,15 @@ static int watch(void)
         now = time(NULL);
 
         if (now >= next_check) {
-            if (is_n3n_fabric()) {
+            if (is_camex_fabric()) {
+                if (!g_cfg.dry_run && !camex_alive()) {
+                    misses++;
+                    warn_("%s is not running (miss %d) — restarting camex tunnel", g_cfg.camex_bin, misses);
+                    camex_apply();
+                } else {
+                    misses = 0;
+                }
+            } else if (is_n3n_fabric()) {
                 if (!g_cfg.dry_run && !n3n_alive()) {
                     misses++;
                     warn_("%s is not running (miss %d) — restarting n3n tunnel", g_cfg.n3n_bin, misses);
@@ -3186,6 +3460,7 @@ static int watch(void)
     if (g_snd.active)
         sound_ep_end(time(NULL));
     sound_close();
+    camex_down();
     n3n_down();
     note("stopping");
     return 0;
@@ -3255,9 +3530,18 @@ static int cmd_status(void)
             printf("fingerprint    - (known after the next start)\n");
         }
     }
-    printf("fabric         %s\n", is_n3n_fabric() ? "N3n" : "Wireguard");
+    printf("fabric         %s\n", is_camex_fabric() ? "Camex" : is_n3n_fabric() ? "N3n" : "Wireguard");
     printf("overlay ip     %s\n", store_get("cerberus_overlay_ip", v, sizeof v) ? v : "-");
-    if (is_n3n_fabric()) {
+    if (is_camex_fabric()) {
+        printf("camex server   %s\n", store_get("cerberus_camex_endpoint", v, sizeof v) ? v : "-");
+        printf("transport      %s\n", *g_cfg.camex_transport ? g_cfg.camex_transport
+            : (store_get("cerberus_camex_transport", v, sizeof v) ? v : "udp"));
+        printf("gateway ip     %s\n", camex_gateway_ip());
+        printf("key generation %s\n", store_get("cerberus_camex_gen", v, sizeof v) ? v : "-");
+        printf("network subnet %s%s\n", node_subnet(),
+               store_get("cerberus_network_subnet", v, sizeof v) ? "" : " (from CERBERUS_SUBNET)");
+        printf("claim code     %s\n", store_get("cerberus_claim_code", v, sizeof v) ? v : "-");
+    } else if (is_n3n_fabric()) {
         printf("supernode      %s\n", store_get("cerberus_n3n_supernode", v, sizeof v) ? v : "-");
         printf("community      %s\n", store_get("cerberus_n3n_community", v, sizeof v) ? v : "-");
         printf("gateway ip     %s\n", *n3n_gateway_ip() ? n3n_gateway_ip() : "-");
@@ -3350,6 +3634,9 @@ static const char g_init_tail[] =
     "export CERBERUS_N3N_BIN=\"$(uenv n3n_bin)\"\n"
     "export CERBERUS_N3N_CONF=\"$(uenv n3n_conf)\"\n"
     "export CERBERUS_N3N_FEDERATION_PUBKEY=\"$(uenv n3n_federation_pubkey)\"\n"
+    "export CERBERUS_CAMEX_BIN=\"$(uenv camex_bin)\"\n"
+    "export CERBERUS_CAMEX_TRANSPORT=\"$(uenv camex_transport)\"\n"
+    "export CERBERUS_CAMEX_TUN_DEV=\"$(uenv camex_tun_dev)\"\n"
     "CERBERUS_N3N_IFACE=$(uenv n3n_iface)\n"
     "export CERBERUS_N3N_IFACE=${CERBERUS_N3N_IFACE:-n3n0}\n"
     "CERBERUS_IFACE=$(uenv iface)\n"
@@ -3489,7 +3776,9 @@ static int cmd_clean(void)
         "node_id", "fabric", "overlay_ip", "hub_endpoint", "hub_pubkey", "allowed_ips", "network_subnet",
         "hub_ip", "n3n_community", "n3n_key", "n3n_supernode", "n3n_gateway_ip", "n3n_user",
         "n3n_password", "n3n_cipher", "n3n_gen", "n3n_bin", "n3n_iface", "n3n_conf",
-        "n3n_federation_pubkey", "claim_code", "device_key", "device_pubkey", "api", "enrollment_token",
+        "n3n_federation_pubkey", "camex_endpoint", "camex_pubkey", "camex_client_id", "camex_psk",
+        "camex_gateway_ip", "camex_transport", "camex_gen", "camex_bin", "camex_tun_dev",
+        "claim_code", "device_key", "device_pubkey", "api", "enrollment_token",
         "hostname", "kind", "iface", "subnet", "ca", "heartbeat", "ping_target", "ping_interval",
         "ping_timeout", "ping_fails", "events", "snapshot_url", "sound", "audio_url", "audio_rate",
         "sound_margin", "sound_min_db", "sound_hold", "archive_port",
@@ -3503,6 +3792,7 @@ static int cmd_clean(void)
     /* Где мы лежим на самом деле: на камере это /usr/sbin/cerberus, на стенде — что угодно. */
     known = self_path(self, sizeof self) >= 0;
 
+    camex_down();
     n3n_down();
     runf("ip link del dev %s", g_cfg.iface);
     runf("ip link del dev %s", g_cfg.n3n_iface);
@@ -3590,6 +3880,9 @@ static void usage(void)
         "  CERBERUS_N3N_IFACE          n3n TAP interface  [n3n0]\n"
         "  CERBERUS_N3N_CONF           temporary 0600 n3n-edge config path  [/var/run/cerberus-n3n.conf]\n"
         "  CERBERUS_N3N_FEDERATION_PUBKEY  optional n3n federation public key\n"
+        "  CERBERUS_CAMEX_BIN          external camex client binary for Camex networks  [camex]\n"
+        "  CERBERUS_CAMEX_TRANSPORT    optional Camex transport override: udp | tcp\n"
+        "  CERBERUS_CAMEX_TUN_DEV      optional TUN device override (/dev/net/tun or /dev/camex)\n"
         "  CERBERUS_PIDFILE            where the hook finds the agent  [/var/run/cerberus.pid]\n"
         "  CERBERUS_SEED               randomness kept between starts  [/etc/cerberus/seed]\n"
         "  CERBERUS_RANDOM_DEV         the kernel's random device  [/dev/urandom]\n"
