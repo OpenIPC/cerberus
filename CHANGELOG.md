@@ -4,6 +4,12 @@ The version lives in `CERBERUS_VERSION` in `src/cerberus.c` (`MAJOR.MINOR.PATCH`
 published only as the [`latest`](https://github.com/OpenIPC/cerberus/releases/latest) release
 (see the README); this file is the change history, newest first.
 
+## 0.3.9 — 2026-12-26
+
+- Camex routing fix: install the `/32` device route to `gatewayOverlayIp` (and the tenant subnet
+  route via it) on Camex's TUN interface after startup and on watch ticks, so `/32` client TUNs
+  outside the gateway's `/24` reach the relay without `ENETUNREACH`.
+
 ## 0.3.8 — 2026-12-26
 
 - Load `tun` kernel module (`modprobe tun`, best-effort) before spawning `camex` or `n3n` when

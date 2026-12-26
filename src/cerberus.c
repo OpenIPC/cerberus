@@ -71,7 +71,7 @@
 
 /* The version of every build, release builds included (#32); `make VERSION=...` overrides it for a test build. */
 #ifndef CERBERUS_VERSION
-#define CERBERUS_VERSION "0.3.8"
+#define CERBERUS_VERSION "0.3.9"
 #endif
 
 /* Where the errors are decoded. Printed after every fatal one: the reader is on a camera
@@ -1927,6 +1927,50 @@ static void split_host_port(const char *ep, char *host, size_t host_sz, char *po
     port[plen] = 0;
 }
 
+/* Locate the TUN interface carrying Camex's /32 overlay address (e.g. tun0).
+ * Uses `ip -o addr show` (BusyBox-compatible; BusyBox ip does not accept `-4`). */
+static int camex_find_dev(const char *ip, char *dev, size_t dev_sz)
+{
+    char cmd[256], out[64];
+    char *argv[] = { "sh", "-c", NULL, NULL };
+    size_t len;
+
+    if (!ip || !*ip) return 0;
+    snprintf(cmd, sizeof cmd,
+        "ip -o addr show 2>/dev/null | awk -v ip='%s' '$4 ~ \"^\"ip\"/\" {print $2; exit}'", ip);
+    argv[2] = cmd;
+    out[0] = 0;
+    if (run(argv, out, sizeof out) != 0)
+        return 0;
+    len = strcspn(out, " \t\r\n");
+    if (len == 0 || len >= dev_sz)
+        return 0;
+    memcpy(dev, out, len);
+    dev[len] = 0;
+    return 1;
+}
+
+/* Camex configures its client TUN as a /32 outside the server's /24 (e.g. 10.81.x.y/32 with
+ * gateway 10.200.0.1), so Camex's own `via 10.200.0.1` route setup fails with ENETUNREACH until
+ * a device host route to the gateway exists. Install it here (same pattern as n3n_apply). */
+static int camex_ensure_routes(const char *ip)
+{
+    char dev[64];
+    const char *gwip = camex_gateway_ip();
+    const char *subnet = node_subnet();
+
+    if (g_cfg.dry_run || !camex_find_dev(ip, dev, sizeof dev))
+        return 0;
+    if (*gwip) {
+        runf("ip route replace %s/32 dev %s", gwip, dev);
+        if (*subnet)
+            runf("ip route replace %s via %s dev %s", subnet, gwip, dev);
+    } else if (*subnet) {
+        runf("ip route replace %s dev %s", subnet, dev);
+    }
+    return 1;
+}
+
 static int camex_apply(void)
 {
     char ip[64], cep[256], cpk[128], cid[128], cpsk[128], tr[16];
@@ -1990,6 +2034,14 @@ static int camex_apply(void)
         if (!camex_alive()) {
             warn_("%s exited immediately — check binary, /dev/net/tun or /dev/camex, and credentials", g_cfg.camex_bin);
             return 1;
+        }
+        {
+            int tries;
+            for (tries = 0; tries < 8; tries++) {
+                if (camex_ensure_routes(ip)) break;
+                if (!camex_alive()) break;
+                sleep_ms(500);
+            }
         }
     }
 
@@ -3395,7 +3447,10 @@ static int watch(void)
                     warn_("%s is not running (miss %d) — restarting camex tunnel", g_cfg.camex_bin, misses);
                     camex_apply();
                 } else {
+                    char cip[64];
                     misses = 0;
+                    if (!g_cfg.dry_run && store_get("cerberus_overlay_ip", cip, sizeof cip))
+                        camex_ensure_routes(cip);
                 }
             } else if (is_n3n_fabric()) {
                 if (!g_cfg.dry_run && !n3n_alive()) {
