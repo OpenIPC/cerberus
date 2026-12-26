@@ -71,7 +71,7 @@
 
 /* The version of every build, release builds included (#32); `make VERSION=...` overrides it for a test build. */
 #ifndef CERBERUS_VERSION
-#define CERBERUS_VERSION "0.3.7"
+#define CERBERUS_VERSION "0.3.8"
 #endif
 
 /* Where the errors are decoded. Printed after every fatal one: the reader is on a camera
@@ -1722,6 +1722,17 @@ static void n3n_down(void)
         unlink(g_cfg.n3n_conf);
 }
 
+/* OpenIPC kernels often ship tun.ko as a module that is not loaded at boot; load it
+ * best-effort before starting a userspace tunnel (n3n or camex) if no TUN node exists yet. */
+static void ensure_tun_device(void)
+{
+    char *argv[] = { "modprobe", "tun", NULL };
+
+    if (access("/dev/net/tun", F_OK) == 0 || access("/dev/camex", F_OK) == 0)
+        return;
+    (void)run(argv, NULL, 0);
+}
+
 static int n3n_apply(void)
 {
     char ip[64], comm[64], ckey[128], sn[256], user[64], pass[128], cipher[32], conf[2048];
@@ -1798,6 +1809,7 @@ static int n3n_apply(void)
         }
         close(fd);
 
+        ensure_tun_device();
         pid = fork();
         if (pid < 0) {
             warn_("fork for %s failed: %s", g_cfg.n3n_bin, strerror(errno));
@@ -1861,6 +1873,12 @@ static int camex_alive(void)
     if (g_camex_pid <= 0) return 0;
     r = waitpid(g_camex_pid, &st, WNOHANG);
     if (r == 0) return 1;
+    if (r > 0) {
+        if (WIFSIGNALED(st))
+            warn_("%s (pid %d) died from signal %d", g_cfg.camex_bin, (int)g_camex_pid, WTERMSIG(st));
+        else if (WIFEXITED(st) && WEXITSTATUS(st) != 0)
+            warn_("%s (pid %d) exited with status %d", g_cfg.camex_bin, (int)g_camex_pid, WEXITSTATUS(st));
+    }
     g_camex_pid = 0;
     return 0;
 }
@@ -1935,6 +1953,7 @@ static int camex_apply(void)
         fprintf(stderr, "cerberus: [dry-run] %s --mode client --auto --name %s --server-host %s --port %s --transport %s\n",
                 g_cfg.camex_bin, cid, host, port, transport);
     } else {
+        ensure_tun_device();
         pid = fork();
         if (pid < 0) {
             warn_("fork for %s failed: %s", g_cfg.camex_bin, strerror(errno));

@@ -4,6 +4,12 @@ The version lives in `CERBERUS_VERSION` in `src/cerberus.c` (`MAJOR.MINOR.PATCH`
 published only as the [`latest`](https://github.com/OpenIPC/cerberus/releases/latest) release
 (see the README); this file is the change history, newest first.
 
+## 0.3.8 — 2026-12-26
+
+- Load `tun` kernel module (`modprobe tun`, best-effort) before spawning `camex` or `n3n` when
+  neither `/dev/net/tun` nor `/dev/camex` exists yet.
+- Log the signal or non-zero exit status when `camex` terminates unexpectedly (e.g. `SIGILL`).
+
 ## 0.3.7 — 2026-12-24
 
 - Build fix: avoid `-Werror=format-truncation` on aarch64/arm cross-compilers in `apply_directive`
