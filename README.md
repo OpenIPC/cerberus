@@ -2,11 +2,8 @@
 
 # OpenIPC Cerberus
 
-**English** | [Русский](README.ru.md) | [简体中文](README.zh-CN.md)
-
 [![CI](https://github.com/OpenIPC/cerberus/actions/workflows/ci.yml/badge.svg)](https://github.com/OpenIPC/cerberus/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/OpenIPC/cerberus)](https://github.com/OpenIPC/cerberus/releases/latest)
-[![License](https://img.shields.io/badge/license-Prosperity%203.0-blue)](LICENSE.md)
 [![Platform](https://img.shields.io/badge/platform-OpenIPC-brightgreen)](https://openipc.org)
 
 The cloud agent for cameras running [OpenIPC](https://openipc.org) firmware: a small C daemon that
@@ -330,11 +327,6 @@ A change to the code or the build that leaves the binaries as they are (a build-
 tidy-up, a comment, a workflow edit to the tests or the publication) can carry the `no-release`
 label instead: no new version, no release.
 There are no versioned releases to pin: a rollback is a revert plus a new version.
-
-## License
-
-[The Prosperity Public License 3.0.0](LICENSE.md): free for noncommercial use, with a 30-day trial
-for commercial use. See [LICENSE.md](LICENSE.md) for the full terms.
 
 ## Support
 
